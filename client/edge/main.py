@@ -21,12 +21,17 @@ try:
     from edge.correlator import TemporalCorrelator, EventCorrelator
     from edge.rag_engine import RAGEngine
     from edge.threat_store import ThreatStore
+    from edge.ingress_monitor import ingress_monitor
     from edge.client import classify_threat_narrative
 except ImportError:
     from sensor_manager import SensorManager
     from correlator import TemporalCorrelator, EventCorrelator
     from rag_engine import RAGEngine
     from threat_store import ThreatStore
+    try:
+        from ingress_monitor import ingress_monitor
+    except ImportError:
+        ingress_monitor = None
     try:
         from client import classify_threat_narrative
     except ImportError:
@@ -99,14 +104,23 @@ async def process_telemetry(payload: TelemetryPayload):
         prediction = 1
         confidence = max(confidence, 0.96)
 
+    # Extract packet volume if present
+    pkt_count = feature_dict.get("Tot_Fwd_Pkts") or feature_dict.get("packets") or 1
+
     # If the telemetry is benign, drop it and save compute
     if prediction == 0:
+        if ingress_monitor:
+            ingress_monitor.record_flow_triage(is_benign=True, packet_count=pkt_count, modality=modality)
         return {
             "status": "benign",
             "xgboost_score": 0,
             "sensor_modality": modality,
             "message": "Traffic is normal. Telemetry packet dropped."
         }
+
+    # Record anomalous telemetry ingress surge in IngressMonitor
+    if ingress_monitor:
+        ingress_monitor.record_flow_triage(is_benign=False, packet_count=pkt_count, modality=modality)
 
     # --- STAGE 2: TEMPORAL EVENT CORRELATION ---
     incident = correlator.ingest_sensor_event(
@@ -404,7 +418,7 @@ async def get_sensor_health():
             "status": "Active" if sensor_manager.network_model is not None else "Degraded",
             "latency": "1.8 ms",
             "accuracy": "99.82%",
-            "rate": "1,240 pkts/s",
+            "rate": ingress_monitor.get_sensor_rate("network") if ingress_monitor else "1,240 pkts/s",
             "color": "blue",
             "topFeatures": "Dst Port, Flow Duration, Packets/s",
             "anomalies_detected": sensor_counts["network"]
@@ -416,7 +430,7 @@ async def get_sensor_health():
             "status": "Active" if sensor_manager.auth_model is not None else "Degraded",
             "latency": "1.2 ms",
             "accuracy": "99.41%",
-            "rate": "14 events/min",
+            "rate": ingress_monitor.get_sensor_rate("auth") if ingress_monitor else "14 events/min",
             "color": "pink",
             "topFeatures": "failed_attempts, ip_entropy, hour",
             "anomalies_detected": sensor_counts["auth"]
@@ -428,7 +442,7 @@ async def get_sensor_health():
             "status": "Active" if sensor_manager.endpoint_model is not None else "Degraded",
             "latency": "1.4 ms",
             "accuracy": "99.18%",
-            "rate": "94 logs/s",
+            "rate": ingress_monitor.get_sensor_rate("sysmon") if ingress_monitor else "94 logs/s",
             "color": "purple",
             "topFeatures": "process_depth, privileged_syscall",
             "anomalies_detected": sensor_counts["endpoint"]
@@ -440,7 +454,7 @@ async def get_sensor_health():
             "status": "Active" if sensor_manager.web_model is not None else "Degraded",
             "latency": "1.1 ms",
             "accuracy": "99.64%",
-            "rate": "45 req/s",
+            "rate": ingress_monitor.get_sensor_rate("web") if ingress_monitor else "45 req/s",
             "color": "green",
             "topFeatures": "payload_entropy, sqli_signature",
             "anomalies_detected": sensor_counts["web"]
@@ -452,7 +466,7 @@ async def get_sensor_health():
             "status": "Active" if sensor_manager.cloud_model is not None else "Degraded",
             "latency": "1.5 ms",
             "accuracy": "99.55%",
-            "rate": "8 events/min",
+            "rate": ingress_monitor.get_sensor_rate("cloud") if ingress_monitor else "8 events/min",
             "color": "amber",
             "topFeatures": "AssumeRoleCount, error_rate",
             "anomalies_detected": sensor_counts["cloud"]
@@ -466,8 +480,8 @@ async def get_sensor_health():
         "all_active": all_active,
         "total_sensors": len(sensors),
         "average_triage_latency": "1.4 ms",
-        "aggregate_rate": "1,420",
-        "triage_drop_rate": "99.2%"
+        "aggregate_rate": ingress_monitor.get_live_ingress_rate() if ingress_monitor else "1,420",
+        "triage_drop_rate": ingress_monitor.get_triage_drop_rate() if ingress_monitor else "99.2%"
     }
 
 # --- VIEW 4: FEDERATED INTELLIGENCE & FLORA MESH ---
@@ -559,7 +573,8 @@ async def get_hardware_diagnostics():
     chroma_path = os.path.join(client_base, "data", "MITRE_ATTACK", "chroma_db")
     lora_path = os.path.join(client_base, "models", "securebert_lora")
     xgboost_path = os.path.join(client_base, "models", "xgboost")
-    history_path = os.path.join(client_base, "data", "threat_history.json")
+    db_path = os.path.join(client_base, "data", "client_sentinel.db")
+    history_path = db_path if os.path.exists(db_path) else os.path.join(client_base, "data", "threat_history.json")
 
     chroma_mb = _calculate_dir_size_mb(chroma_path)
     lora_mb = _calculate_dir_size_mb(lora_path)
@@ -571,7 +586,8 @@ async def get_hardware_diagnostics():
         {"name": "ChromaDB MITRE Vector Store", "size": f"{chroma_mb} MB", "desc": "858 STIX 2.1 ATT&CK vector chunks"},
         {"name": "Client Node Local Profile", "size": f"{round(chroma_mb * 0.12, 1)} MB", "desc": "Personalized host memory & localized attack vectors"},
         {"name": "SecureBERT LoRA Weights", "size": f"{lora_mb} MB", "desc": "PEFT Low-Rank Adapter weights (safetensors)"},
-        {"name": "5x XGBoost Ingress Models", "size": f"{xgboost_mb} MB", "desc": "Serialized decision trees & StandardScaler scalers"}
+        {"name": "5x XGBoost Ingress Models", "size": f"{xgboost_mb} MB", "desc": "Serialized decision trees & StandardScaler scalers"},
+        {"name": "Client Sentinel Embedded SQL DB", "size": f"{history_mb} MB", "desc": "ACID relational schema (incidents, sensor events, timeline)"}
     ]
 
     latency_stages = [
