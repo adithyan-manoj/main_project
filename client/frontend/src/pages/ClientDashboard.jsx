@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import SlimSidebar from '../components/layout/SlimSidebar';
 import DashboardHeader from '../components/layout/DashboardHeader';
+import GlobalThreatAlert from '../components/GlobalThreatAlert';
 import CommandCenter from './CommandCenter';
 import IncidentHub from './IncidentHub';
 import TelemetryMatrix from './TelemetryMatrix';
@@ -12,6 +13,8 @@ import {
   fetchNodeInfo, 
   fetchFederationStatus, 
   fetchRemediationStatus, 
+  fetchLatestIncident,
+  resolveIncident,
   blockIP, 
   quarantineHost 
 } from '../api/client';
@@ -48,6 +51,10 @@ export default function ClientDashboard() {
   const [newBlockIp, setNewBlockIp] = useState('');
   const [configToast, setConfigToast] = useState(null);
 
+  // Active intrusion detection & pop-up notification state
+  const [activeIncident, setActiveIncident] = useState(null);
+  const [dismissedIncidentIds, setDismissedIncidentIds] = useState(new Set());
+
   const triggerGlobalRefresh = () => {
     setRefreshTrigger(prev => prev + 1);
   };
@@ -57,15 +64,16 @@ export default function ClientDashboard() {
     setTimeout(() => setConfigToast(null), 3000);
   };
 
-  // Poll node identity & federation status from real backend
+  // Poll node identity, federation status, and active incidents from real backend
   useEffect(() => {
     let isMounted = true;
     const loadHostData = async () => {
       try {
-        const [nodeData, fedData, remData] = await Promise.allSettled([
+        const [nodeData, fedData, remData, incidentData] = await Promise.allSettled([
           fetchNodeInfo(),
           fetchFederationStatus(),
-          fetchRemediationStatus()
+          fetchRemediationStatus(),
+          fetchLatestIncident()
         ]);
 
         if (isMounted && nodeData.status === 'fulfilled' && nodeData.value) {
@@ -86,13 +94,22 @@ export default function ClientDashboard() {
         if (isMounted && remData.status === 'fulfilled' && remData.value) {
           setRemediationState(remData.value);
         }
+
+        if (isMounted && incidentData.status === 'fulfilled' && incidentData.value) {
+          const inc = incidentData.value;
+          if (inc.has_active_incident && inc.severity !== 'NORMAL') {
+            setActiveIncident(inc);
+          } else {
+            setActiveIncident(null);
+          }
+        }
       } catch (err) {
         console.warn("[ClientDashboard] Backend sync notice:", err);
       }
     };
 
     loadHostData();
-    const interval = setInterval(loadHostData, 5000);
+    const interval = setInterval(loadHostData, 3000);
     return () => {
       isMounted = false;
       clearInterval(interval);
@@ -125,6 +142,38 @@ export default function ClientDashboard() {
     }
   };
 
+  const handleAlertBlockIp = async (cleanIp) => {
+    try {
+      const res = await blockIP(cleanIp);
+      setRemediationState(prev => ({ ...prev, blocked_ips: res.blocked_ips }));
+      showConfigToast(`Firewall rule applied: Blocked ${cleanIp}`);
+      triggerGlobalRefresh();
+    } catch (err) {
+      showConfigToast(`Failed to block IP: ${err.message}`);
+    }
+  };
+
+  const handleAlertResolve = async () => {
+    try {
+      await resolveIncident();
+      setActiveIncident(null);
+      showConfigToast("Security incident neutralized. Host returned to normal baseline monitoring.");
+      triggerGlobalRefresh();
+    } catch (err) {
+      showConfigToast(`Failed to resolve incident: ${err.message}`);
+    }
+  };
+
+  const incidentKey = activeIncident ? (activeIncident.id || activeIncident.timestamp || activeIncident.source_entity || 'active') : null;
+  const isAlertDismissed = incidentKey ? dismissedIncidentIds.has(incidentKey) : false;
+  const isBannerShowing = Boolean(activeIncident && !isAlertDismissed && activeIncident.has_active_incident);
+
+  const handleDismissAlert = () => {
+    if (incidentKey) {
+      setDismissedIncidentIds(prev => new Set([...prev, incidentKey]));
+    }
+  };
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#eef1f5] text-gray-800 font-sans select-none">
       {/* 1. Left Persistent Slim Dark Sidebar */}
@@ -135,9 +184,27 @@ export default function ClientDashboard() {
       />
 
       {/* 2. Main Outer Canvas with Subtle Dotted Grid Pattern */}
-      <div className="flex-1 h-full overflow-hidden p-3 sm:p-4 lg:p-5 bg-dotted-pattern flex flex-col">
-        {/* 3. Main Workspace Container */}
-        <main className="flex-1 h-full overflow-y-auto bg-white/95 backdrop-blur-md rounded-3xl sm:rounded-[32px] border border-gray-200/80 shadow-md p-6 sm:p-8 lg:p-9 flex flex-col justify-between">
+      <div className="flex-1 h-full overflow-hidden p-3 sm:p-4 lg:p-5 bg-dotted-pattern flex flex-col relative">
+        {/* Global Attack Alert Pop-up Notification */}
+        {isBannerShowing && (
+          <GlobalThreatAlert
+            incident={activeIncident}
+            onNavigateTab={(tab) => {
+              setActiveTab(tab);
+              handleDismissAlert();
+            }}
+            onBlockIp={handleAlertBlockIp}
+            onResolve={handleAlertResolve}
+            onDismiss={handleDismissAlert}
+          />
+        )}
+
+        {/* 3. Main Workspace Container with Ambient Breach Indicator */}
+        <main className={`flex-1 h-full overflow-y-auto bg-white/95 backdrop-blur-md rounded-3xl sm:rounded-[32px] border transition-all duration-500 shadow-md p-6 sm:p-8 lg:p-9 flex flex-col justify-between ${
+          isBannerShowing 
+            ? 'border-rose-400 ring-2 ring-rose-500/30 shadow-[0_0_30px_rgba(244,63,94,0.15)]' 
+            : 'border-gray-200/80'
+        }`}>
           <div className="space-y-6">
             {/* Header & View Navigation Pill Tabs */}
             <DashboardHeader

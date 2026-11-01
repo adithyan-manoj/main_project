@@ -686,6 +686,8 @@ async def get_latest_incident():
     technique_id = match.group(1) if match else "T1498"
 
     return {
+        "id": latest.get("id") or f"evt-{int(time.time()*1000)}",
+        "timestamp": latest.get("timestamp") or datetime.now().strftime("%H:%M:%S"),
         "has_active_incident": True,
         "classification": classification,
         "technique_id": technique_id,
