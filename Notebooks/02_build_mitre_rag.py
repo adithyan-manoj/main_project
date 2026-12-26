@@ -21,7 +21,7 @@ def build_mitre_vector_db():
         print("MITRE framework already downloaded.")
 
     print("\n--- STEP 2: PARSING THREAT INTELLIGENCE ---")
-    with open(json_path, 'r') as f:
+    with open(json_path, 'r', encoding='utf-8') as f:
         mitre_data = json.load(f)
 
     # Extract all Attack Patterns (Techniques)
