@@ -37,41 +37,15 @@ except ImportError:
 
 logging.basicConfig(level=logging.INFO)
 
-CLASS_LABELS_2 = {
-    0: "Benign / Normal Traffic",
-    1: "Malicious Cyber Threat",
-}
-
-CLASS_LABELS_6 = {
-    0: "Benign / Defensive Operations",
-    1: "T1498: Denial of Service & Impact",
-    2: "T1110: Brute Force & Credential Access",
-    3: "T1059: Command and Scripting Interpreter",
-    4: "T1190: Exploit Public-Facing Application",
-    5: "T1098: Account Manipulation & Priv Escalation",
-}
-
-
-def select_device(preferred: Optional[str] = None) -> torch.device:
-    """
-    Selects the best compute accelerator automatically:
-      CUDA (NVIDIA RTX 3050) -> MPS (Apple Silicon) -> CPU.
-    Honors explicit `preferred` argument or FEDTHREAT_DEVICE env var.
-    """
-    choice = (preferred or os.getenv("FEDTHREAT_DEVICE", "")).strip().lower()
-    if choice == "cpu":
-        return torch.device("cpu")
-    if choice == "cuda" and torch.cuda.is_available():
-        return torch.device("cuda")
-    if choice == "mps" and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return torch.device("mps")
-
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
-
+# Master MITRE CTI Classes trained on authentic CTI reports (Phase 3)
+CLASS_NAMES = [
+    "Benign / Defensive Operations",               # Class 0
+    "T1498: Denial of Service & Impact",            # Class 1
+    "T1110: Brute Force & Credential Access",       # Class 2
+    "T1059: Command and Scripting Interpreter",     # Class 3
+    "T1190: Exploit Public-Facing Application",      # Class 4
+    "T1098: Account Manipulation & Priv Escalation" # Class 5
+]
 
 class FedThreatClient(fl.client.NumPyClient):
     """
@@ -405,16 +379,67 @@ class FedThreatClient(fl.client.NumPyClient):
         with torch.no_grad():
             outputs = merged_model(**inputs)
             probs = torch.softmax(outputs.logits, dim=-1)[0]
-            predicted_class = int(torch.argmax(probs).item())
-            confidence = float(probs[predicted_class].detach().cpu().item())
-
-        label_name = self.id2label.get(predicted_class, f"Class {predicted_class}")
+            predicted_class = torch.argmax(probs, dim=-1).item()
+            confidence = float(probs[predicted_class].item())
+            
+        threat_class = CLASS_NAMES[predicted_class] if predicted_class < len(CLASS_NAMES) else f"Technique Class {predicted_class}"
         return {
-            "threat_class": label_name,
-            "class_id": predicted_class,
+            "threat_class": threat_class,
             "confidence": round(confidence, 4),
-            "num_labels": self.num_labels,
+            "class_index": predicted_class,
+            "engine": "SecureBERT-FLoRA-Merged"
         }
+
+_LOCAL_SECUREBERT_MODEL = None
+_LOCAL_SECUREBERT_TOKENIZER = None
+
+def get_local_securebert():
+    """Returns cached, local SecureBERT + LoRA model for zero-latency local inference."""
+    global _LOCAL_SECUREBERT_MODEL, _LOCAL_SECUREBERT_TOKENIZER
+    if _LOCAL_SECUREBERT_MODEL is None:
+        import os
+        from peft import PeftModel
+        model_name = "ehsanaghaei/SecureBERT"
+        _LOCAL_SECUREBERT_TOKENIZER = AutoTokenizer.from_pretrained(model_name)
+        base_model = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=6)
+        candidates = [
+            os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'models', 'securebert_lora')),
+            os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'Models', 'SecureBERT')),
+            os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Models', 'SecureBERT')),
+        ]
+        adapter_path = candidates[0]
+        for c in candidates:
+            if os.path.exists(c):
+                adapter_path = c
+                break
+        _LOCAL_SECUREBERT_MODEL = PeftModel.from_pretrained(base_model, adapter_path)
+        _LOCAL_SECUREBERT_MODEL.eval()
+        logging.info(f"Initialized standalone SecureBERT + LoRA classifier from {adapter_path}")
+    return _LOCAL_SECUREBERT_TOKENIZER, _LOCAL_SECUREBERT_MODEL
+
+def classify_threat_narrative(narrative_text: str) -> dict:
+    """
+    Performs real neural sequence classification on narrative CTI text using fine-tuned SecureBERT + LoRA.
+    """
+    try:
+        tokenizer, model = get_local_securebert()
+        inputs = tokenizer(narrative_text, return_tensors="pt", truncation=True, max_length=256)
+        with torch.no_grad():
+            outputs = model(**inputs)
+            probs = torch.softmax(outputs.logits, dim=-1)[0]
+            pred_idx = torch.argmax(probs, dim=-1).item()
+            conf = float(probs[pred_idx].item())
+        
+        threat_class = CLASS_NAMES[pred_idx] if pred_idx < len(CLASS_NAMES) else f"Technique Class {pred_idx}"
+        return {
+            "threat_class": threat_class,
+            "confidence": round(conf, 4),
+            "class_index": pred_idx,
+            "engine": "SecureBERT-LoRA-Neural"
+        }
+    except Exception as e:
+        logging.warning(f"[SecureBERT Inference Warning] Local neural classification error: {e}")
+        raise e
 
 
 def trigger_federated_round(
