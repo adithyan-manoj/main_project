@@ -8,6 +8,8 @@ import numpy as np
 import flwr as fl
 from flwr.common import (
     Code,
+    EvaluateIns,
+    EvaluateRes,
     FitIns,
     FitRes,
     GetPropertiesIns,
@@ -555,16 +557,49 @@ class FLoRAStrategy(fl.server.strategy.Strategy):
 
     def configure_evaluate(
         self, server_round: int, parameters: Parameters, client_manager: fl.server.client_manager.ClientManager
-    ) -> List[Tuple[ClientProxy, fl.common.EvaluateIns]]:
-        return []
+    ) -> List[Tuple[ClientProxy, EvaluateIns]]:
+        """Dispatches global LoRA parameters to available clients for local evaluation."""
+        if parameters is None:
+            return []
+        proxies = list(client_manager.all().values())
+        if not proxies:
+            return []
+        cfg: Dict[str, Scalar] = {
+            "server_round": server_round,
+            "model_version": int(self.current_model_version),
+        }
+        return [(proxy, EvaluateIns(parameters, cfg)) for proxy in proxies]
 
     def aggregate_evaluate(
         self,
         server_round: int,
-        results: List[Tuple[ClientProxy, fl.common.EvaluateRes]],
-        failures: List[Union[Tuple[ClientProxy, fl.common.EvaluateRes], BaseException]],
+        results: List[Tuple[ClientProxy, EvaluateRes]],
+        failures: List[Union[Tuple[ClientProxy, EvaluateRes], BaseException]],
     ) -> Tuple[Optional[float], Dict[str, Scalar]]:
-        return None, {}
+        """Aggregates weighted evaluation loss across reporting clients."""
+        if not results:
+            return None, {}
+        weighted_loss = 0.0
+        total_examples = 0
+        for _, eval_res in results:
+            loss_val = float(eval_res.loss)
+            if not np.isfinite(loss_val):
+                continue
+            weight = max(1, int(eval_res.num_examples))
+            weighted_loss += loss_val * weight
+            total_examples += weight
+        if total_examples == 0:
+            return None, {}
+        avg_loss = round(weighted_loss / total_examples, 4)
+        self.registry.log_event(
+            "ROUND_EVALUATED",
+            f"Round {server_round}: Global eval_loss={avg_loss:.4f} across {len(results)} client(s).",
+        )
+        return float(avg_loss), {
+            "num_eval_clients": len(results),
+            "total_eval_samples": total_examples,
+            "eval_loss": float(avg_loss),
+        }
 
     def evaluate(self, server_round: int, parameters: Parameters) -> Optional[Tuple[float, Dict[str, Scalar]]]:
         return None

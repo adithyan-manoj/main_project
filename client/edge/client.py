@@ -447,6 +447,13 @@ class FedThreatClient(fl.client.NumPyClient):
 
         return self.get_parameters(config=None), int(out_metrics["num_samples"]), out_metrics
 
+    def evaluate(self, parameters, config):
+        """Evaluates incoming global LoRA parameters on local edge data (privacy-safe scalars only)."""
+        if parameters:
+            self.set_parameters(parameters)
+        metrics = self._compute_local_metrics(trained=0)
+        return float(metrics["local_loss"]), int(metrics["num_samples"]), metrics
+
     def dynamic_merge_and_infer(self, raw_telemetry: str) -> dict:
         """Stage 3: Zero-Latency Inference without mutating LoRA adapters across FL rounds."""
         self.model.to(self.device)
