@@ -75,9 +75,12 @@ def evaluate_test_set():
     print("=" * 72)
 
     # 1. Hardware Selection
-    if torch.backends.mps.is_available():
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        print(f"✅ Accelerator: NVIDIA CUDA ({torch.cuda.get_device_name(0)})")
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         device = torch.device("mps")
-        print("✅ Accelerator: Apple Silicon GPU (device='mps')")
+        print("✅ Accelerator: Apple Silicon MPS")
     else:
         device = torch.device("cpu")
         print("⚠️ Accelerator: Using CPU")

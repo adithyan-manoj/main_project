@@ -1,391 +1,298 @@
-"""
-Verification suite for FedThreat Cohort-Scoped Ephemeral AES-256-GCM Encryption
-and FLoRAStrategy security guarantees.
-
-Covers:
-  1. Happy path (Option B X25519 + Option A round_key) matches plaintext FedAvg bit-for-bit
-  2. Downlink global parameter encryption & decryption round-trip
-  3. Tamper / InvalidTag rejection (1-bit flip) without crashing
-  4. Replay / AAD spoof rejection (cross-round and cross-client)
-  5. Unselected client rejection (no ephemeral round key issued)
-  6. Non-finite (NaN / Inf) weight rejection
-  7. Ephemeral key hygiene (round_keys & selected_cohorts cleared after aggregate_fit)
-  8. Multi-array ordering (>10 arrays, e.g., arr_0..arr_12) without pickle
-  9. Client/server crypto_utils parity & latency benchmark on ~3.4 MB LoRA payload
- 10. Server audit logging without leaking secret keys or nonces
-"""
-
+import json
 import os
+import shutil
 import sys
-import time
+import tempfile
 import unittest
-from typing import Dict, List
-
-import flwr as fl
 import numpy as np
-from cryptography.exceptions import InvalidTag
-from flwr.common import (
-    Code,
-    FitRes,
-    GetPropertiesIns,
-    GetPropertiesRes,
-    Parameters,
-    Scalar,
-    Status,
-    ndarrays_to_parameters,
-    parameters_to_ndarrays,
-)
+import flwr as fl
+from flwr.common import Code, FitRes, GetPropertiesRes, Status, ndarrays_to_parameters
 
-ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, ROOT_DIR)
-sys.path.insert(0, os.path.join(ROOT_DIR, "client"))
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.append(os.path.abspath(os.path.dirname(__file__)))
 
-from server.crypto_utils import (
-    build_aad,
-    decode_b64,
-    decrypt_ndarrays,
-    derive_aes_key,
-    encrypt_ndarrays,
-    generate_x25519_keypair,
-)
-from server.flora_strategy import FLoRAStrategy
-from server.server_registry import ServerRegistry
-from edge import crypto_utils as client_crypto
+try:
+    from server.flora_strategy import FLoRAStrategy
+    from server.model_store import GlobalModelStore
+    from server.server_registry import ServerRegistry
+except ImportError:
+    from flora_strategy import FLoRAStrategy
+    from model_store import GlobalModelStore
+    from server_registry import ServerRegistry
 
 
-class _FakeClientProxy(fl.server.client_proxy.ClientProxy):
-    """Minimal ClientProxy mock supporting get_properties() for X25519 handshakes."""
+class FakeClientProxy:
+    def __init__(self, cid: str, props: dict | None = None, fail_props: bool = False):
+        self.cid = cid
+        self._props = props or {}
+        self._fail_props = fail_props
 
-    def __init__(self, cid: str, logical_id: str = None, provide_ecdh: bool = True):
-        super().__init__(cid)
-        self.logical_id = logical_id or cid
-        self.provide_ecdh = provide_ecdh
-        self._priv = None
-
-    def get_properties(self, ins: GetPropertiesIns, timeout, group_id) -> GetPropertiesRes:
-        props: Dict[str, Scalar] = {"client_id": self.logical_id}
-        if self.provide_ecdh:
-            priv, pub_b64 = generate_x25519_keypair()
-            self._priv = priv
-            props["ecdh_pub_b64"] = pub_b64
-        return GetPropertiesRes(status=Status(code=Code.OK, message="OK"), properties=props)
-
-    def derive_key_from_fit_config(self, cfg: Dict[str, Scalar]) -> bytes:
-        server_round = int(cfg["server_round"])
-        client_id = str(cfg["client_id"])
-        if "server_ecdh_pub_b64" in cfg:
-            assert self._priv is not None
-            key = derive_aes_key(self._priv, str(cfg["server_ecdh_pub_b64"]), server_round, client_id=client_id)
-            self._priv = None
-            return key
-        return decode_b64(str(cfg["round_key_b64"]))
-
-    def get_parameters(self, ins, timeout, group_id):
-        raise NotImplementedError
-
-    def fit(self, ins, timeout, group_id):
-        raise NotImplementedError
-
-    def evaluate(self, ins, timeout, group_id):
-        raise NotImplementedError
-
-    def reconnect(self, ins, timeout, group_id):
-        raise NotImplementedError
+    def get_properties(self, ins, timeout=None, group_id=None):
+        if self._fail_props:
+            raise NotImplementedError("Client does not implement get_properties")
+        return GetPropertiesRes(
+            status=Status(code=Code.OK, message="OK"),
+            properties=self._props,
+        )
 
 
-class _FakeClientManager(fl.server.client_manager.ClientManager):
-    def __init__(self, clients: List[_FakeClientProxy]):
-        self._clients = {c.cid: c for c in clients}
+class FakeClientManager:
+    def __init__(self, proxies):
+        self._proxies = {p.cid: p for p in proxies}
 
-    def num_available(self) -> int:
-        return len(self._clients)
-
-    def register(self, client) -> bool:
-        self._clients[client.cid] = client
-        return True
-
-    def unregister(self, client) -> None:
-        self._clients.pop(client.cid, None)
+    def num_available(self):
+        return len(self._proxies)
 
     def all(self):
-        return dict(self._clients)
+        return dict(self._proxies)
 
-    def wait_for(self, num_clients: int, timeout: float = 86400) -> bool:
-        return len(self._clients) >= num_clients
-
-    def sample(self, num_clients: int, min_num_clients=None, criterion=None):
-        return list(self._clients.values())[:num_clients]
+    def sample(self, num_clients, min_num_clients=None):
+        return list(self._proxies.values())[:num_clients]
 
 
-def _make_fit_res(params: Parameters, num_examples: int, metrics=None) -> FitRes:
-    return FitRes(
-        status=Status(code=Code.OK, message="OK"),
-        parameters=params,
-        num_examples=num_examples,
-        metrics=metrics or {},
-    )
-
-
-class TestFLoRAStrategySecurity(unittest.TestCase):
-    def setUp(self):
-        self.test_db = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "data", "test_flora_security.db")
-        )
-        self.registry = ServerRegistry(db_path=self.test_db)
-        self.sample_w1 = [
-            np.arange(12, dtype=np.float32).reshape(3, 4),
-            np.linspace(0.1, 0.5, 5, dtype=np.float32),
-        ]
-        self.sample_w2 = [
-            np.arange(12, dtype=np.float32).reshape(3, 4) * 2.0,
-            np.linspace(1.0, 2.0, 5, dtype=np.float32),
-        ]
-
-    def tearDown(self):
+class TestFLoRAStrategyPhase3(unittest.TestCase):
+    def _cleanup_db(self):
         for suffix in ("", "-wal", "-shm"):
-            p = self.test_db + suffix
-            if os.path.exists(p):
+            path = self.test_db + suffix
+            if os.path.exists(path):
                 try:
-                    os.remove(p)
+                    os.remove(path)
                 except OSError:
                     pass
 
-    def _run_plaintext_baseline(self, weights_and_samples):
-        plain = FLoRAStrategy(registry=self.registry, enable_encryption=False)
-        clients = [_FakeClientProxy(cid, provide_ecdh=False) for cid, _, _ in weights_and_samples]
-        cm = _FakeClientManager(clients)
-        plain.configure_fit(1, Parameters(tensors=[], tensor_type="numpy.ndarray"), cm)
-        results = [
-            (c, _make_fit_res(ndarrays_to_parameters(w), n))
-            for c, (_, w, n) in zip(clients, weights_and_samples)
+    def setUp(self):
+        self.test_db = os.path.abspath(os.path.join(os.path.dirname(__file__), "data", "test_flora_phase3.db"))
+        self._cleanup_db()
+        self.test_ckpt_dir = tempfile.mkdtemp(prefix="fedthreat_test_flora_ckpt_")
+        self.registry = ServerRegistry(db_path=self.test_db)
+        self.model_store = GlobalModelStore(base_dir=self.test_ckpt_dir, registry=self.registry)
+
+    def tearDown(self):
+        self._cleanup_db()
+        shutil.rmtree(self.test_ckpt_dir, ignore_errors=True)
+
+    def _make_proxies(self):
+        return [
+            FakeClientProxy(
+                "uuid-a",
+                {
+                    "client_id": "org-a-common",
+                    "novelty_score": 0.25,
+                    "quality_score": 0.85,
+                    "local_loss": 0.35,
+                    "num_samples": 60,
+                    "class_counts_json": json.dumps({"0": 40, "1": 20}),
+                },
+            ),
+            FakeClientProxy(
+                "uuid-b",
+                {
+                    "client_id": "org-b-rare",
+                    "novelty_score": 0.92,
+                    "quality_score": 0.90,
+                    "local_loss": 1.25,
+                    "num_samples": 45,
+                    "class_counts_json": json.dumps({"0": 15, "5": 30}),
+                },
+            ),
+            FakeClientProxy(
+                "uuid-c",
+                {
+                    "client_id": "org-c-noisy",
+                    "novelty_score": 0.55,
+                    "quality_score": 0.12,
+                    "local_loss": 0.70,
+                    "num_samples": 4,
+                    "class_counts_json": json.dumps({"0": 2, "1": 2}),
+                },
+            ),
+            FakeClientProxy(
+                "uuid-d",
+                {
+                    "client_id": "org-d-web",
+                    "novelty_score": 0.84,
+                    "quality_score": 0.88,
+                    "local_loss": 1.10,
+                    "num_samples": 40,
+                    "class_counts_json": json.dumps({"0": 15, "4": 25}),
+                },
+            ),
         ]
-        agg_params, _ = plain.aggregate_fit(1, results, [])
-        return parameters_to_ndarrays(agg_params)
 
-    def test_happy_path_x25519_matches_plaintext(self):
-        baseline = self._run_plaintext_baseline([
-            ("c1", self.sample_w1, 30),
-            ("c2", self.sample_w2, 70),
-        ])
-
+    def test_multi_round_ta_csfedavg_pp_flow_and_sqlite_logging(self):
         strategy = FLoRAStrategy(
             registry=self.registry,
-            min_fit_clients=2,
-            min_available_clients=2,
-            enable_encryption=True,
-            key_exchange="x25519",
-            encrypt_downlink=True,
+            model_store=self.model_store,
+            min_fit_clients=3,
+            min_available_clients=3,
+            selection_mode="ta_csfedavg_pp",
+            clients_per_round=3,
+            num_anchors=1,
         )
-        c1 = _FakeClientProxy("proxy-1", logical_id="org-alpha")
-        c2 = _FakeClientProxy("proxy-2", logical_id="org-beta")
-        cm = _FakeClientManager([c1, c2])
+        proxies = self._make_proxies()
+        cm = FakeClientManager(proxies)
+        strategy.initialize_parameters(cm)
 
-        global_init = ndarrays_to_parameters(self.sample_w1)
-        fit_ins_list = strategy.configure_fit(1, global_init, cm)
-        self.assertEqual(len(fit_ins_list), 2)
+        init_params = ndarrays_to_parameters([np.array([1.0, 0.0, 0.0], dtype=np.float32)])
 
-        results = []
-        for (proxy, fit_ins), local_w, n in zip(fit_ins_list, [self.sample_w1, self.sample_w2], [30, 70]):
-            self.assertEqual(fit_ins.config["params_encrypted"], 1)
-            key = proxy.derive_key_from_fit_config(fit_ins.config)
-            aad = client_crypto.build_aad(1, str(fit_ins.config["client_id"]), str(fit_ins.config["model_version"]))
+        # Round 1: cold-start selects 3 and aggregates their updates
+        fit_ins_r1 = strategy.configure_fit(1, init_params, cm)
+        self.assertEqual(len(fit_ins_r1), 3)
 
-            # Verify downlink decryption reproduces global_init identically
-            dec_downlink = client_crypto.decrypt_ndarrays(
-                parameters_to_ndarrays(fit_ins.parameters), key, aad
+        # Simulate returns with distinct LoRA deltas
+        deltas = {
+            "uuid-a": np.array([1.05, 0.02, 0.0], dtype=np.float32),
+            "uuid-b": np.array([1.30, 0.40, 0.05], dtype=np.float32),
+            "uuid-d": np.array([1.20, 0.05, 0.35], dtype=np.float32),
+            "uuid-c": np.array([-2.0, 1.5, -1.0], dtype=np.float32),
+        }
+        results_r1 = []
+        for proxy, _ in fit_ins_r1:
+            res = FitRes(
+                status=Status(code=Code.OK, message="OK"),
+                parameters=ndarrays_to_parameters([deltas[proxy.cid]]),
+                num_examples=proxy._props["num_samples"],
+                metrics={**proxy._props, "train_loss": proxy._props["local_loss"] * 0.8},
             )
-            for a, b in zip(dec_downlink, self.sample_w1):
-                np.testing.assert_array_equal(a, b)
+            results_r1.append((proxy, res))
 
-            # Encrypt uplink with client_crypto (verifies cross-module parity)
-            enc_up = client_crypto.encrypt_ndarrays(local_w, key, aad)
-            results.append((proxy, _make_fit_res(ndarrays_to_parameters(enc_up), n, {"encrypted": 1})))
+        agg_params_r1, metrics_r1 = strategy.aggregate_fit(1, results_r1, [])
+        self.assertIsNotNone(agg_params_r1)
+        self.assertEqual(metrics_r1["num_clients"], 3)
+        self.assertGreater(metrics_r1["global_loss"], 0.0)
 
-        agg_params, metrics = strategy.aggregate_fit(1, results, [])
-        self.assertIsNotNone(agg_params)
-        self.assertEqual(metrics["num_clients"], 2)
-        self.assertEqual(metrics["skipped_bad"], 0)
-        self.assertEqual(metrics["crypto_verified"], 2)
+        # Round 2: TA-CSFedAvg++ picks 2 Hunters (org-b-rare, org-d-web) + 1 Anchor (org-a-common)
+        fit_ins_r2 = strategy.configure_fit(2, agg_params_r1, cm)
+        self.assertEqual(len(fit_ins_r2), 3)
+        selected_roles = {p._props["client_id"]: ins.config["role"] for p, ins in fit_ins_r2}
 
-        agg_arrays = parameters_to_ndarrays(agg_params)
-        for enc_layer, plain_layer in zip(agg_arrays, baseline):
-            np.testing.assert_array_equal(enc_layer, plain_layer)
+        self.assertEqual(selected_roles["org-b-rare"], "hunter")
+        self.assertEqual(selected_roles["org-d-web"], "hunter")
+        self.assertEqual(selected_roles["org-a-common"], "anchor")
+        self.assertNotIn("org-c-noisy", selected_roles)
 
-        # Ephemeral key hygiene: round keys must be purged after aggregate_fit
-        self.assertNotIn(1, strategy.round_keys)
-        self.assertNotIn(1, strategy.selected_cohorts)
+        # Confirm SQLite recorded ALL 4 clients (3 selected + 1 skipped with reason)
+        latest = self.registry.get_latest_selection_round()
+        self.assertEqual(latest["round_num"], 2)
+        self.assertEqual(len(latest["rows"]), 4)
+        noisy_row = next(r for r in latest["rows"] if r["client_id"] == "org-c-noisy")
+        self.assertEqual(noisy_row["role"], "skipped")
+        self.assertIn("low quality", noisy_row["reason"].lower())
 
-    def test_happy_path_round_key_option_a(self):
-        baseline = self._run_plaintext_baseline([("c1", self.sample_w1, 100)])
+        # Verify aggregated class counts are populated for heatmap
+        agg_counts = self.registry.get_aggregated_class_counts()
+        self.assertEqual(agg_counts["global_totals"]["5"], 30)
+        self.assertEqual(agg_counts["global_totals"]["4"], 25)
 
+    def test_nan_update_is_dropped_safely(self):
         strategy = FLoRAStrategy(
             registry=self.registry,
-            enable_encryption=True,
-            key_exchange="round_key",
-            encrypt_downlink=True,
-        )
-        c1 = _FakeClientProxy("c1", provide_ecdh=False)
-        fit_ins_list = strategy.configure_fit(2, ndarrays_to_parameters(self.sample_w2), _FakeClientManager([c1]))
-        self.assertEqual(len(fit_ins_list), 1)
-
-        proxy, fit_ins = fit_ins_list[0]
-        self.assertIn("round_key_b64", fit_ins.config)
-        key = proxy.derive_key_from_fit_config(fit_ins.config)
-        aad = build_aad(2, str(fit_ins.config["client_id"]), str(fit_ins.config["model_version"]))
-
-        enc_up = encrypt_ndarrays(self.sample_w1, key, aad)
-        agg_params, metrics = strategy.aggregate_fit(2, [(proxy, _make_fit_res(ndarrays_to_parameters(enc_up), 100))], [])
-        self.assertEqual(metrics["crypto_verified"], 1)
-        for enc_layer, plain_layer in zip(parameters_to_ndarrays(agg_params), baseline):
-            np.testing.assert_array_equal(enc_layer, plain_layer)
-        self.assertEqual(strategy.round_keys, {})
-
-    def test_tamper_invalid_tag_rejected(self):
-        strategy = FLoRAStrategy(registry=self.registry, enable_encryption=True, key_exchange="x25519")
-        c1 = _FakeClientProxy("c1")
-        fit_ins_list = strategy.configure_fit(1, Parameters(tensors=[], tensor_type="numpy.ndarray"), _FakeClientManager([c1]))
-        proxy, fit_ins = fit_ins_list[0]
-        key = proxy.derive_key_from_fit_config(fit_ins.config)
-        aad = build_aad(1, str(fit_ins.config["client_id"]), str(fit_ins.config["model_version"]))
-
-        enc = encrypt_ndarrays(self.sample_w1, key, aad)
-        # Flip 1 bit in ciphertext body
-        tampered = [enc[0].copy()]
-        tampered[0][15] ^= 0x01
-
-        agg_params, metrics = strategy.aggregate_fit(1, [(proxy, _make_fit_res(ndarrays_to_parameters(tampered), 10))], [])
-        self.assertIsNone(agg_params)
-        self.assertEqual(metrics["skipped_bad"], 1)
-        self.assertEqual(metrics["num_clients"], 0)
-        self.assertNotIn(1, strategy.round_keys)
-
-        logs = self.registry.get_recent_logs(20)
-        self.assertTrue(any(l["event_type"] == "CRYPTO_REJECTED" and "InvalidTag" in l["message"] for l in logs))
-
-    def test_replay_wrong_round_and_wrong_client_rejected(self):
-        # Cross-round replay: encrypt for round 1, submit in round 2
-        strategy = FLoRAStrategy(registry=self.registry, enable_encryption=True, key_exchange="x25519")
-        c1 = _FakeClientProxy("c1")
-        cm = _FakeClientManager([c1])
-
-        _, fit_ins_r1 = strategy.configure_fit(1, Parameters(tensors=[], tensor_type="numpy.ndarray"), cm)[0]
-        key_r1 = c1.derive_key_from_fit_config(fit_ins_r1.config)
-        aad_r1 = build_aad(1, str(fit_ins_r1.config["client_id"]), "v1")
-        enc_r1 = encrypt_ndarrays(self.sample_w1, key_r1, aad_r1)
-        strategy.aggregate_fit(1, [], [])  # Purges round 1 keys
-
-        _, fit_ins_r2 = strategy.configure_fit(2, Parameters(tensors=[], tensor_type="numpy.ndarray"), cm)[0]
-        key_r2 = c1.derive_key_from_fit_config(fit_ins_r2.config)
-        agg_params, metrics = strategy.aggregate_fit(2, [(c1, _make_fit_res(ndarrays_to_parameters(enc_r1), 10))], [])
-        self.assertIsNone(agg_params)
-        self.assertEqual(metrics["skipped_bad"], 1)
-
-        # Cross-client AAD spoof using the right key but wrong client_id in AAD
-        _, fit_ins_r3 = strategy.configure_fit(3, Parameters(tensors=[], tensor_type="numpy.ndarray"), cm)[0]
-        key_r3 = c1.derive_key_from_fit_config(fit_ins_r3.config)
-        wrong_aad = build_aad(3, "impostor-client", "v1")
-        spoofed = encrypt_ndarrays(self.sample_w1, key_r3, wrong_aad)
-        with self.assertRaises(InvalidTag):
-            decrypt_ndarrays(spoofed, key_r3, build_aad(3, "c1", "v1"))
-
-        agg_params3, metrics3 = strategy.aggregate_fit(3, [(c1, _make_fit_res(ndarrays_to_parameters(spoofed), 10))], [])
-        self.assertIsNone(agg_params3)
-        self.assertEqual(metrics3["skipped_bad"], 1)
-        self.assertNotEqual(key_r1, key_r2)
-
-    def test_unselected_client_rejected(self):
-        strategy = FLoRAStrategy(
-            registry=self.registry,
+            model_store=self.model_store,
             min_fit_clients=1,
             min_available_clients=1,
-            fraction_fit=0.5,
-            enable_encryption=True,
-            key_exchange="x25519",
         )
-        c1 = _FakeClientProxy("selected-1")
-        c2 = _FakeClientProxy("unselected-2")
-        cm = _FakeClientManager([c1, c2])
+        good_proxy = FakeClientProxy("uuid-good", {"client_id": "good-org", "num_samples": 10})
+        bad_proxy = FakeClientProxy("uuid-bad", {"client_id": "bad-org", "num_samples": 10})
 
-        fit_ins_list = strategy.configure_fit(1, Parameters(tensors=[], tensor_type="numpy.ndarray"), cm)
-        self.assertEqual(len(fit_ins_list), 1)
-        self.assertEqual(fit_ins_list[0][0].cid, "selected-1")
-
-        # Unselected client tries to submit forged payload
-        forged_params = ndarrays_to_parameters([np.zeros(32, dtype=np.uint8)])
-        selected_key = c1.derive_key_from_fit_config(fit_ins_list[0][1].config)
-        valid_params = ndarrays_to_parameters(
-            encrypt_ndarrays(self.sample_w1, selected_key, build_aad(1, "selected-1", "v1"))
+        good_res = FitRes(
+            status=Status(code=Code.OK, message="OK"),
+            parameters=ndarrays_to_parameters([np.array([0.5, 0.25], dtype=np.float32)]),
+            num_examples=10,
+            metrics={"client_id": "good-org", "local_loss": 0.4},
+        )
+        bad_res = FitRes(
+            status=Status(code=Code.OK, message="OK"),
+            parameters=ndarrays_to_parameters([np.array([float("nan"), 1.0], dtype=np.float32)]),
+            num_examples=10,
+            metrics={"client_id": "bad-org", "local_loss": 9.9},
         )
 
-        agg_params, metrics = strategy.aggregate_fit(
-            1,
-            [
-                (c1, _make_fit_res(valid_params, 10)),
-                (c2, _make_fit_res(forged_params, 999)),
-            ],
-            [],
-        )
-        self.assertIsNotNone(agg_params)
+        agg_params, metrics = strategy.aggregate_fit(1, [(good_proxy, good_res), (bad_proxy, bad_res)], [])
         self.assertEqual(metrics["num_clients"], 1)
         self.assertEqual(metrics["skipped_bad"], 1)
-        # Ensure forged client's weight did not affect aggregation
-        for agg_layer, orig_layer in zip(parameters_to_ndarrays(agg_params), self.sample_w1):
-            np.testing.assert_array_equal(agg_layer, orig_layer)
+        arr = fl.common.parameters_to_ndarrays(agg_params)[0]
+        self.assertTrue(np.allclose(arr, np.array([0.5, 0.25], dtype=np.float32)))
 
-    def test_nan_weights_rejected_after_decrypt(self):
-        strategy = FLoRAStrategy(registry=self.registry, enable_encryption=True, key_exchange="round_key")
-        c1 = _FakeClientProxy("c1", provide_ecdh=False)
-        _, fit_ins = strategy.configure_fit(1, Parameters(tensors=[], tensor_type="numpy.ndarray"), _FakeClientManager([c1]))[0]
-        key = c1.derive_key_from_fit_config(fit_ins.config)
-        bad_w = [np.array([1.0, np.nan, 3.0], dtype=np.float32)]
-        enc_bad = encrypt_ndarrays(bad_w, key, build_aad(1, "c1", "v1"))
-
-        agg_params, metrics = strategy.aggregate_fit(1, [(c1, _make_fit_res(ndarrays_to_parameters(enc_bad), 10))], [])
-        self.assertIsNone(agg_params)
-        self.assertEqual(metrics["skipped_bad"], 1)
-
-    def test_multi_array_numeric_ordering_no_pickle(self):
-        # 14 arrays ensures arr_10..arr_13 don't sort before arr_2
-        arrays = [np.full((2, 2), i, dtype=np.float32) for i in range(14)]
-        key = os.urandom(32)
-        aad = build_aad(5, "node-a", "v1")
-        enc = encrypt_ndarrays(arrays, key, aad)
-        dec = decrypt_ndarrays(enc, key, aad)
-        self.assertEqual(len(dec), 14)
-        for i, arr in enumerate(dec):
-            np.testing.assert_array_equal(arr, arrays[i])
-
-    def test_lora_3_4mb_latency_benchmark_and_log_hygiene(self):
-        # ~3.4 MB float32 payload (890,118 params ~ SecureBERT r=8 LoRA adapter)
-        lora_arrays = [
-            np.random.default_rng(42).standard_normal(890118, dtype=np.float32)
-        ]
-        strategy = FLoRAStrategy(registry=self.registry, enable_encryption=True, key_exchange="x25519")
-        c1 = _FakeClientProxy("bench-node")
-        _, fit_ins = strategy.configure_fit(1, Parameters(tensors=[], tensor_type="numpy.ndarray"), _FakeClientManager([c1]))[0]
-        key = c1.derive_key_from_fit_config(fit_ins.config)
-        key_b64 = client_crypto.encode_b64(key)
-        aad = build_aad(1, "bench-node", "v1")
-
-        t0 = time.perf_counter()
-        enc = encrypt_ndarrays(lora_arrays, key, aad)
-        t_enc_ms = (time.perf_counter() - t0) * 1000
-
-        t1 = time.perf_counter()
-        dec = decrypt_ndarrays(enc, key, aad)
-        t_dec_ms = (time.perf_counter() - t1) * 1000
-
-        np.testing.assert_array_equal(dec[0], lora_arrays[0])
-        print(
-            f"\n[Benchmark] 3.4 MB LoRA payload ({lora_arrays[0].nbytes / (1024*1024):.2f} MB): "
-            f"encrypt={t_enc_ms:.2f} ms, decrypt={t_dec_ms:.2f} ms"
+    def test_legacy_client_without_get_properties_still_works(self):
+        strategy = FLoRAStrategy(
+            registry=self.registry,
+            model_store=self.model_store,
+            min_fit_clients=1,
+            min_available_clients=1,
+            clients_per_round=1,
         )
+        legacy = FakeClientProxy("legacy-01", fail_props=True)
+        cm = FakeClientManager([legacy])
+        init_params = ndarrays_to_parameters([np.array([0.1, 0.2], dtype=np.float32)])
+        fit_ins = strategy.configure_fit(1, init_params, cm)
+        self.assertEqual(len(fit_ins), 1)
+        self.assertEqual(fit_ins[0][0].cid, "legacy-01")
 
-        strategy.aggregate_fit(1, [(c1, _make_fit_res(ndarrays_to_parameters(enc), 50))], [])
-        # Audit logs must never leak raw/base64 keys
-        all_logs = " ".join(entry["message"] for entry in self.registry.get_recent_logs(100))
-        self.assertNotIn(key_b64, all_logs)
-        self.assertNotIn(str(fit_ins.config["server_ecdh_pub_b64"]), all_logs)
+    def test_dynamic_recalculation_joins_disconnects_and_dedup(self):
+        strategy = FLoRAStrategy(
+            registry=self.registry,
+            model_store=self.model_store,
+            min_fit_clients=1,
+            min_available_clients=1,
+            selection_mode="ta_csfedavg_pp",
+            selection_fraction=0.20,
+            min_clients_per_round=3,
+            num_anchors=1,
+        )
+        init_params = ndarrays_to_parameters([np.array([1.0, 0.0, 0.0], dtype=np.float32)])
+
+        def make_pop(count: int, include_dup: bool = False):
+            out = []
+            for i in range(count):
+                out.append(FakeClientProxy(
+                    f"uuid-{i:03d}",
+                    {
+                        "client_id": f"org-{i:03d}",
+                        "novelty_score": 0.85 if i % 4 == 0 else 0.35,
+                        "quality_score": 0.85,
+                        "local_loss": 0.9 if i % 4 == 0 else 0.4,
+                        "num_samples": 40,
+                        "class_counts_json": json.dumps({"0": 25, str(1 + i % 5): 15}),
+                    },
+                ))
+            if include_dup and out:
+                # Simulate reconnect leaving stale proxy for same logical client_id
+                out.append(FakeClientProxy(
+                    "uuid-stale-000",
+                    {
+                        "client_id": "org-000",
+                        "novelty_score": 0.85,
+                        "quality_score": 0.85,
+                        "local_loss": 0.9,
+                        "num_samples": 40,
+                        "class_counts_json": json.dumps({"0": 25, "1": 15}),
+                    },
+                ))
+            return out
+
+        # Round 1: 25 clients -> 5 selected
+        r1 = strategy.configure_fit(1, init_params, FakeClientManager(make_pop(25)))
+        self.assertEqual(len(r1), 5)
+
+        # Round 2: clients disconnect down to 10 (+1 duplicate proxy) -> 3 unique selected (2H + 1A)
+        r2 = strategy.configure_fit(2, init_params, FakeClientManager(make_pop(10, include_dup=True)))
+        self.assertEqual(len(r2), 3)
+        ids_r2 = [p._props["client_id"] for p, _ in r2]
+        self.assertEqual(len(set(ids_r2)), 3)
+        roles_r2 = [ins.config["role"] for _, ins in r2]
+        self.assertEqual(roles_r2.count("anchor"), 1)
+        self.assertEqual(roles_r2.count("hunter"), 2)
+
+        # Round 3: severe disconnect down to 2 clients -> safely returns 2 without crash/deadlock
+        r3 = strategy.configure_fit(3, init_params, FakeClientManager(make_pop(2)))
+        self.assertEqual(len(r3), 2)
+
+        # Round 4: clients scale up to 35 -> 7 selected (6H + 1A)
+        r4 = strategy.configure_fit(4, init_params, FakeClientManager(make_pop(35)))
+        self.assertEqual(len(r4), 7)
+        roles_r4 = [ins.config["role"] for _, ins in r4]
+        self.assertEqual(roles_r4.count("anchor"), 1)
+        self.assertEqual(roles_r4.count("hunter"), 6)
 
 
 if __name__ == "__main__":

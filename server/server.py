@@ -8,17 +8,14 @@ try:
         NUM_ROUNDS,
         MIN_FIT_CLIENTS,
         MIN_AVAILABLE_CLIENTS,
-        ENABLE_MTLS,
-        TLS_CA_CERT,
-        TLS_SERVER_CERT,
-        TLS_SERVER_KEY,
-        ENABLE_PAYLOAD_ENCRYPTION,
-        KEY_EXCHANGE_MODE,
-        ENCRYPT_DOWNLINK,
-        MODEL_VERSION,
+        SELECTION_MODE,
+        CLIENT_SELECTION_FRACTION,
+        MIN_CLIENTS_PER_ROUND,
+        NUM_ANCHORS,
+        GLOBAL_CHECKPOINTS_DIR,
     )
-    from server.crypto_utils import load_pem_bytes
     from server.flora_strategy import FLoRAStrategy
+    from server.model_store import GlobalModelStore, get_or_create_dist_token
     from server.server_registry import ServerRegistry
 except ImportError:
     from config import (
@@ -26,17 +23,14 @@ except ImportError:
         NUM_ROUNDS,
         MIN_FIT_CLIENTS,
         MIN_AVAILABLE_CLIENTS,
-        ENABLE_MTLS,
-        TLS_CA_CERT,
-        TLS_SERVER_CERT,
-        TLS_SERVER_KEY,
-        ENABLE_PAYLOAD_ENCRYPTION,
-        KEY_EXCHANGE_MODE,
-        ENCRYPT_DOWNLINK,
-        MODEL_VERSION,
+        SELECTION_MODE,
+        CLIENT_SELECTION_FRACTION,
+        MIN_CLIENTS_PER_ROUND,
+        NUM_ANCHORS,
+        GLOBAL_CHECKPOINTS_DIR,
     )
-    from crypto_utils import load_pem_bytes
     from flora_strategy import FLoRAStrategy
+    from model_store import GlobalModelStore, get_or_create_dist_token
     from server_registry import ServerRegistry
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [CENTRAL FLOWER SERVER] %(message)s")
@@ -61,40 +55,46 @@ def _load_tls_certificates() -> Optional[Tuple[bytes, bytes, bytes]]:
 def run_central_server():
     """
     Launches the central FedThreat Federated Learning Orchestration Server.
-    Listens on SERVER_ADDRESS and logs state to SQLite ServerRegistry.
+    Listens on SERVER_ADDRESS, runs TA-CSFedAvg++ client selection, and logs
+    all state/decisions to SQLite ServerRegistry.
     """
     logging.info("=" * 65)
-    logging.info("   🚀 FEDTHREAT CENTRAL FEDERATED AGGREGATOR SERVER 🚀")
+    logging.info("   FEDTHREAT CENTRAL FEDERATED AGGREGATOR SERVER")
     logging.info("=" * 65)
     logging.info(f"Host Address:         {SERVER_ADDRESS}")
     logging.info(f"Target FL Rounds:     {NUM_ROUNDS}")
     logging.info(f"Min Participating:    {MIN_FIT_CLIENTS}")
-    logging.info(f"TLS/mTLS Enabled:     {ENABLE_MTLS}")
-    logging.info(f"Payload Encryption:   {ENABLE_PAYLOAD_ENCRYPTION} ({KEY_EXCHANGE_MODE})")
-    logging.info(f"Encrypt Downlink:     {ENCRYPT_DOWNLINK}")
+    logging.info(f"Selection Mode:       {SELECTION_MODE}")
+    logging.info(
+        f"Dynamic Participation: {CLIENT_SELECTION_FRACTION * 100:.0f}% "
+        f"(min K={MIN_CLIENTS_PER_ROUND}, Anchors={NUM_ANCHORS})"
+    )
 
     registry = ServerRegistry()
-    certificates = _load_tls_certificates()
-    if KEY_EXCHANGE_MODE == "round_key" and ENABLE_PAYLOAD_ENCRYPTION and not ENABLE_MTLS:
-        logging.warning(
-            "Option A (round_key) is active with TLS disabled. Enable FEDTHREAT_ENABLE_MTLS=true "
-            "or use FEDTHREAT_KEY_EXCHANGE=x25519 for production deployments."
-        )
-
+    model_store = GlobalModelStore(base_dir=GLOBAL_CHECKPOINTS_DIR, registry=registry)
+    get_or_create_dist_token()
+    latest_meta = model_store.get_latest_metadata()
+    logging.info(
+        f"Global Checkpoints:   {GLOBAL_CHECKPOINTS_DIR} "
+        f"(latest={'v' + str(latest_meta['version']) if latest_meta else 'none'})"
+    )
     registry.log_event(
         "SERVER_START",
-        f"Flower server starting on {SERVER_ADDRESS} (tls={ENABLE_MTLS}, "
-        f"enc={ENABLE_PAYLOAD_ENCRYPTION}, kex={KEY_EXCHANGE_MODE})",
+        (
+            f"Flower server starting on {SERVER_ADDRESS} "
+            f"[mode={SELECTION_MODE}, fraction={CLIENT_SELECTION_FRACTION:.2f}, min_K={MIN_CLIENTS_PER_ROUND}]"
+        ),
     )
 
     strategy = FLoRAStrategy(
         registry=registry,
         min_fit_clients=MIN_FIT_CLIENTS,
         min_available_clients=MIN_AVAILABLE_CLIENTS,
-        enable_encryption=ENABLE_PAYLOAD_ENCRYPTION,
-        key_exchange=KEY_EXCHANGE_MODE,
-        encrypt_downlink=ENCRYPT_DOWNLINK,
-        model_version=MODEL_VERSION,
+        selection_mode=SELECTION_MODE,
+        selection_fraction=CLIENT_SELECTION_FRACTION,
+        min_clients_per_round=MIN_CLIENTS_PER_ROUND,
+        num_anchors=NUM_ANCHORS,
+        model_store=model_store,
     )
 
     try:

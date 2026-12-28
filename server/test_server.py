@@ -17,17 +17,22 @@ except ImportError:
 
 
 class TestServerComponents(unittest.TestCase):
+    def _cleanup_db(self):
+        for suffix in ("", "-wal", "-shm"):
+            path = self.test_db + suffix
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
     def setUp(self):
-        # Use an in-memory or test database
         self.test_db = os.path.abspath(os.path.join(os.path.dirname(__file__), "data", "test_registry.db"))
+        self._cleanup_db()
         self.registry = ServerRegistry(db_path=self.test_db)
 
     def tearDown(self):
-        if os.path.exists(self.test_db):
-            try:
-                os.remove(self.test_db)
-            except Exception:
-                pass
+        self._cleanup_db()
 
     def test_database_initialization(self):
         self.assertTrue(os.path.exists(self.test_db))
