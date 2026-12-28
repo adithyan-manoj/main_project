@@ -288,7 +288,7 @@ MITRE ATT&CK CONTEXT:
 {mitre_context}
 """
         payload = {
-            "model": "llama3.1:8b",
+            "model": "llama3.2:3b",
             "prompt": prompt,
             "stream": False,
             "format": "json"
@@ -331,7 +331,7 @@ Current Memory Usage: {memory}%
 Keep it extremely professional and military-style. Do not use markdown.
 """
         payload = {
-            "model": "llama3.1:8b",
+            "model": "llama3.2:3b",
             "prompt": prompt,
             "stream": False
         }

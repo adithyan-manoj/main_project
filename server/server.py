@@ -2,12 +2,34 @@ import logging
 import flwr as fl
 
 try:
-    from server.config import SERVER_ADDRESS, NUM_ROUNDS, MIN_FIT_CLIENTS, MIN_AVAILABLE_CLIENTS
+    from server.config import (
+        SERVER_ADDRESS,
+        NUM_ROUNDS,
+        MIN_FIT_CLIENTS,
+        MIN_AVAILABLE_CLIENTS,
+        SELECTION_MODE,
+        CLIENT_SELECTION_FRACTION,
+        MIN_CLIENTS_PER_ROUND,
+        NUM_ANCHORS,
+        GLOBAL_CHECKPOINTS_DIR,
+    )
     from server.flora_strategy import FLoRAStrategy
+    from server.model_store import GlobalModelStore, get_or_create_dist_token
     from server.server_registry import ServerRegistry
 except ImportError:
-    from config import SERVER_ADDRESS, NUM_ROUNDS, MIN_FIT_CLIENTS, MIN_AVAILABLE_CLIENTS
+    from config import (
+        SERVER_ADDRESS,
+        NUM_ROUNDS,
+        MIN_FIT_CLIENTS,
+        MIN_AVAILABLE_CLIENTS,
+        SELECTION_MODE,
+        CLIENT_SELECTION_FRACTION,
+        MIN_CLIENTS_PER_ROUND,
+        NUM_ANCHORS,
+        GLOBAL_CHECKPOINTS_DIR,
+    )
     from flora_strategy import FLoRAStrategy
+    from model_store import GlobalModelStore, get_or_create_dist_token
     from server_registry import ServerRegistry
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [CENTRAL FLOWER SERVER] %(message)s")
@@ -16,22 +38,46 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [CENTRAL FLOWER SERV
 def run_central_server():
     """
     Launches the central FedThreat Federated Learning Orchestration Server.
-    Listens on SERVER_ADDRESS and logs state to SQLite ServerRegistry.
+    Listens on SERVER_ADDRESS, runs TA-CSFedAvg++ client selection, and logs
+    all state/decisions to SQLite ServerRegistry.
     """
     logging.info("=" * 65)
-    logging.info("   🚀 FEDTHREAT CENTRAL FEDERATED AGGREGATOR SERVER 🚀")
+    logging.info("   FEDTHREAT CENTRAL FEDERATED AGGREGATOR SERVER")
     logging.info("=" * 65)
     logging.info(f"Host Address:         {SERVER_ADDRESS}")
     logging.info(f"Target FL Rounds:     {NUM_ROUNDS}")
     logging.info(f"Min Participating:    {MIN_FIT_CLIENTS}")
+    logging.info(f"Selection Mode:       {SELECTION_MODE}")
+    logging.info(
+        f"Dynamic Participation: {CLIENT_SELECTION_FRACTION * 100:.0f}% "
+        f"(min K={MIN_CLIENTS_PER_ROUND}, Anchors={NUM_ANCHORS})"
+    )
 
     registry = ServerRegistry()
-    registry.log_event("SERVER_START", f"Flower server starting on {SERVER_ADDRESS}")
+    model_store = GlobalModelStore(base_dir=GLOBAL_CHECKPOINTS_DIR, registry=registry)
+    get_or_create_dist_token()
+    latest_meta = model_store.get_latest_metadata()
+    logging.info(
+        f"Global Checkpoints:   {GLOBAL_CHECKPOINTS_DIR} "
+        f"(latest={'v' + str(latest_meta['version']) if latest_meta else 'none'})"
+    )
+    registry.log_event(
+        "SERVER_START",
+        (
+            f"Flower server starting on {SERVER_ADDRESS} "
+            f"[mode={SELECTION_MODE}, fraction={CLIENT_SELECTION_FRACTION:.2f}, min_K={MIN_CLIENTS_PER_ROUND}]"
+        ),
+    )
 
     strategy = FLoRAStrategy(
         registry=registry,
         min_fit_clients=MIN_FIT_CLIENTS,
-        min_available_clients=MIN_AVAILABLE_CLIENTS
+        min_available_clients=MIN_AVAILABLE_CLIENTS,
+        selection_mode=SELECTION_MODE,
+        selection_fraction=CLIENT_SELECTION_FRACTION,
+        min_clients_per_round=MIN_CLIENTS_PER_ROUND,
+        num_anchors=NUM_ANCHORS,
+        model_store=model_store,
     )
 
     try:

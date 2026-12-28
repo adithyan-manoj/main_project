@@ -9,7 +9,7 @@ from peft import LoraConfig, get_peft_model, TaskType
 
 MODEL_NAME = "ehsanaghaei/SecureBERT"
 NUM_CLASSES = 6
-BATCH_SIZE = 16
+BATCH_SIZE = 4
 NUM_EPOCHS = 5
 LEARNING_RATE = 2e-4
 MAX_LENGTH = 128
@@ -48,12 +48,15 @@ def train_model():
     print("=" * 70)
 
     # 1. Device Setup
-    if torch.backends.mps.is_available():
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        print(f"✅ Accelerator: NVIDIA CUDA ({torch.cuda.get_device_name(0)})")
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         device = torch.device("mps")
-        print("✅ Accelerator: Apple Silicon Metal Performance Shaders (device='mps')")
+        print("✅ Accelerator: Apple Silicon MPS")
     else:
         device = torch.device("cpu")
-        print("⚠️ Accelerator: MPS not available. Using CPU.")
+        print("⚠️ Accelerator: Using CPU")
 
     # 2. Paths
     data_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "client", "data"))

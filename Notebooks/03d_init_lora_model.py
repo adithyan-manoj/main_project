@@ -12,12 +12,16 @@ def init_and_verify_lora():
     print("=" * 70)
 
     # 1. Device Selection (Apple Silicon GPU / MPS vs CPU)
-    if torch.backends.mps.is_available():
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        print(f"✅ Accelerator: NVIDIA CUDA ({torch.cuda.get_device_name(0)})")
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         device = torch.device("mps")
-        print("✅ Hardware Accelerator: Apple Silicon GPU detected (device='mps')")
+        print("✅ Accelerator: Apple Silicon MPS")
     else:
         device = torch.device("cpu")
-        print("⚠️ Hardware Accelerator: MPS not available. Using CPU.")
+        print("⚠️ Accelerator: Using CPU")
+        
 
     # 2. Load Base SecureBERT for 6-Class Sequence Classification
     print(f"\n[1/3] Downloading/Loading '{MODEL_NAME}' base model...")

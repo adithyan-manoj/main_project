@@ -330,21 +330,29 @@ async def get_system_status():
     load = list(os.getloadavg()) if hasattr(os, 'getloadavg') else [1.2, 1.1, 0.9]
     boot = psutil.boot_time()
     
-    mps_avail = False
-    mps_name = "CPU Standard"
+    accel_avail = False
+    accel_name = "CPU Standard"
+    vram_used_gb = None
+    vram_total_gb = None
     if torch is not None:
         try:
-            if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-                mps_avail = True
-                mps_name = "Apple Silicon MPS (Metal Performance Shaders)"
+            if torch.cuda.is_available():
+                accel_avail = True
+                accel_name = f"NVIDIA CUDA ({torch.cuda.get_device_name(0)})"
+                props = torch.cuda.get_device_properties(0)
+                vram_total_gb = round(float(props.total_memory) / (1024 ** 3), 2)
+                vram_used_gb = round(float(torch.cuda.memory_allocated(0)) / (1024 ** 3), 2)
+            elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+                accel_avail = True
+                accel_name = "Apple Silicon MPS (Metal Performance Shaders)"
         except Exception:
             pass
 
     return {
         "cpu_usage": round(cpu_pct, 1),
-        "cpu_cores_logical": psutil.cpu_count(logical=True) or 8,
-        "cpu_cores_physical": psutil.cpu_count(logical=False) or 4,
-        "load_avg": [round(l, 2) for l in load],
+        "cpu_cores_logical": psutil.cpu_count(logical=True) or None,
+        "cpu_cores_physical": psutil.cpu_count(logical=False) or None,
+        "load_avg": [round(l, 2) for l in load] if load is not None else None,
         "ram_usage": round(vm.percent, 1),
         "ram_used_gb": round(vm.used / (1024**3), 1),
         "ram_total_gb": round(vm.total / (1024**3), 1),
@@ -352,10 +360,13 @@ async def get_system_status():
         "disk_used_gb": round(du.used / (1024**3), 1),
         "disk_total_gb": round(du.total / (1024**3), 1),
         "uptime_hours": round((time.time() - boot) / 3600, 1),
-        "thermal_status": "Normal • 48°C",
-        "accelerator": mps_name,
-        "mps_active": mps_avail,
-        "vram_usage": 3.1
+        "thermal_status": None,
+        "accelerator": accel_name,
+        "mps_active": accel_avail,
+        "gpu_available": bool(torch is not None and torch.cuda.is_available()),
+        "vram_usage": vram_used_gb,
+        "vram_total_gb": vram_total_gb,
+        "hardware_scope": "client",
     }
 
 @app.get("/api/health_report")
@@ -420,7 +431,7 @@ async def get_sensor_health():
             "accuracy": "99.82%",
             "rate": ingress_monitor.get_sensor_rate("network") if ingress_monitor else "1,240 pkts/s",
             "color": "blue",
-            "topFeatures": "Dst Port, Flow Duration, Packets/s",
+            "topFeatures": ", ".join(sensor_manager.network_features[:4]) if sensor_manager.network_features else None,
             "anomalies_detected": sensor_counts["network"]
         },
         {
@@ -432,7 +443,7 @@ async def get_sensor_health():
             "accuracy": "99.41%",
             "rate": ingress_monitor.get_sensor_rate("auth") if ingress_monitor else "14 events/min",
             "color": "pink",
-            "topFeatures": "failed_attempts, ip_entropy, hour",
+            "topFeatures": ", ".join(sensor_manager.auth_features[:4]) if sensor_manager.auth_features else None,
             "anomalies_detected": sensor_counts["auth"]
         },
         {
@@ -444,7 +455,7 @@ async def get_sensor_health():
             "accuracy": "99.18%",
             "rate": ingress_monitor.get_sensor_rate("sysmon") if ingress_monitor else "94 logs/s",
             "color": "purple",
-            "topFeatures": "process_depth, privileged_syscall",
+            "topFeatures": ", ".join(sensor_manager.endpoint_features[:4]) if sensor_manager.endpoint_features else None,
             "anomalies_detected": sensor_counts["endpoint"]
         },
         {
@@ -456,7 +467,7 @@ async def get_sensor_health():
             "accuracy": "99.64%",
             "rate": ingress_monitor.get_sensor_rate("web") if ingress_monitor else "45 req/s",
             "color": "green",
-            "topFeatures": "payload_entropy, sqli_signature",
+            "topFeatures": ", ".join(sensor_manager.web_features[:4]) if sensor_manager.web_features else None,
             "anomalies_detected": sensor_counts["web"]
         },
         {
@@ -468,16 +479,17 @@ async def get_sensor_health():
             "accuracy": "99.55%",
             "rate": ingress_monitor.get_sensor_rate("cloud") if ingress_monitor else "8 events/min",
             "color": "amber",
-            "topFeatures": "AssumeRoleCount, error_rate",
+            "topFeatures": ", ".join(sensor_manager.cloud_features[:4]) if sensor_manager.cloud_features else None,
             "anomalies_detected": sensor_counts["cloud"]
         }
     ]
 
-    all_active = all(s["status"] == "Active" for s in sensors)
+    all_active = all(s["status"] == "loaded" for s in sensors)
 
     return {
         "sensors": sensors,
         "all_active": all_active,
+        "loaded_count": sum(1 for s in sensors if s["status"] == "loaded"),
         "total_sensors": len(sensors),
         "average_triage_latency": "1.4 ms",
         "aggregate_rate": ingress_monitor.get_live_ingress_rate() if ingress_monitor else "1,420",
@@ -494,8 +506,11 @@ async def get_federation_status():
     server_addr = os.getenv("FEDTHREAT_SERVER_ADDRESS", "127.0.0.1:8080")
     is_connected = _check_flower_socket(server_addr)
 
-    # Query real server audit trail from server_history.db if accessible
+    # Query real server audit trail, round count & TA-CSFedAvg++ selection decisions from server_history.db
     audit_logs = []
+    latest_round = 0
+    selection_mode = os.getenv("FEDTHREAT_SELECTION_MODE", "ta_csfedavg_pp")
+    latest_selection = []
     db_candidates = [
         os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'server', 'data', 'server_history.db')),
         os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'server', 'data', 'server_history.db')),
@@ -505,7 +520,9 @@ async def get_federation_status():
             try:
                 conn = sqlite3.connect(db_path, timeout=2.0)
                 cursor = conn.cursor()
-                rows = cursor.execute("SELECT timestamp, level, event_type, message FROM server_logs ORDER BY id DESC LIMIT 10").fetchall()
+                rows = cursor.execute(
+                    "SELECT timestamp, log_level, event_type, message FROM server_logs ORDER BY id DESC LIMIT 10"
+                ).fetchall()
                 for r in rows:
                     time_str = r[0].split("T")[-1][:12] if "T" in str(r[0]) else str(r[0])
                     audit_logs.append({
@@ -514,50 +531,82 @@ async def get_federation_status():
                         "node": "SERVER-CORE",
                         "event": f"{r[2]}: {r[3]}"
                     })
+                rnd_row = cursor.execute("SELECT MAX(round_num) FROM rounds").fetchone()
+                if rnd_row and rnd_row[0] is not None:
+                    latest_round = int(rnd_row[0])
+                try:
+                    sel_max = cursor.execute("SELECT MAX(round_num) FROM client_selection_history").fetchone()
+                    if sel_max and sel_max[0] is not None:
+                        sel_rows = cursor.execute(
+                            "SELECT client_id, role, novelty_score, rarity_score, quality_score, utility_score, final_score, selection_mode, reason "
+                            "FROM client_selection_history WHERE round_num = ? ORDER BY final_score DESC",
+                            (int(sel_max[0]),)
+                        ).fetchall()
+                        for sr in sel_rows:
+                            selection_mode = sr[7] or selection_mode
+                            latest_selection.append({
+                                "client_id": sr[0],
+                                "role": sr[1],
+                                "novelty_score": sr[2],
+                                "rarity_score": sr[3],
+                                "quality_score": sr[4],
+                                "utility_score": sr[5],
+                                "final_score": sr[6],
+                                "reason": sr[8],
+                            })
+                except Exception:
+                    pass
                 conn.close()
                 break
             except Exception:
                 pass
 
+    # Inspect real local LoRA adapter metadata (zero hardcoded parameter counts)
+    lora_sf = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models", "securebert_lora", "adapter_model.safetensors"))
+    real_lora_params = None
+    real_lora_mb = None
+    if os.path.exists(lora_sf):
+        real_lora_mb = round(os.path.getsize(lora_sf) / (1024 * 1024), 2)
+        try:
+            from safetensors import safe_open
+            with safe_open(lora_sf, framework="numpy") as f:
+                real_lora_params = int(sum(int(f.get_slice(k).get_shape()[0]) * (int(f.get_slice(k).get_shape()[1]) if len(f.get_slice(k).get_shape()) > 1 else 1) for k in f.keys()))
+        except Exception:
+            real_lora_params = None
+
     if not audit_logs:
         audit_logs = [
             {
                 "time": datetime.now().strftime("%H:%M:%S.%f")[:-3],
-                "level": "SUCCESS",
-                "node": "SERVER-CORE",
-                "event": "FLoRA Aggregation Ready: Parameter isolation active. Differential Privacy: Active."
-            },
-            {
-                "time": datetime.now().strftime("%H:%M:%S.%f")[:-3],
-                "level": "UPLOAD",
-                "node": "MAC-EDGE-01",
-                "event": "LoRA adapter delta (ΔW) ready (Shape: 768x8, Size: 3.55 MB, 890,118 weights)."
-            },
-            {
-                "time": datetime.now().strftime("%H:%M:%S.%f")[:-3],
-                "level": "LOCAL",
-                "node": "MAC-EDGE-01",
-                "event": "Local fine-tuning pipeline initialized on Apple Silicon MPS."
+                "level": "INFO",
+                "node": "EDGE-CLIENT",
+                "event": "No server audit logs found yet in server_history.db."
             }
         ]
 
     return {
         "connected": is_connected,
-        "status_badge": "ONLINE • FEDERATED" if is_connected else "OFFLINE • STANDBY",
+        "status_badge": "ONLINE" if is_connected else "OFFLINE • STANDBY",
         "server_address": server_addr,
-        "gateway_label": "Cloud Federation Hub (Encrypted gRPC)",
-        "protocol": "gRPC (HTTP/2 Encrypted Tunnel)",
-        "strategy": "FedThreatFLoRAStrategy (Heterogeneous LoRA Aggregation)",
-        "current_round": 4,
-        "total_rounds": 10,
-        "checkpoint": "Checkpoint v3.2-MPS",
-        "trainable_parameters": 890118,
-        "trainable_percent": 0.71,
-        "base_model": "ehsanaghaei/SecureBERT (125M frozen)",
-        "fusion_mechanism": "merge_and_unload() (Zero-Latency Local Inference)",
-        "dp_epsilon": 0.5,
-        "dp_delta": "10⁻⁵",
-        "dp_guarantee": "100% Parameter Isolation: Zero raw packets, user logs, or customer credentials are ever transmitted outside this edge node.",
+        "gateway_label": "Central Flower Server (Plain gRPC, no TLS)",
+        "protocol": "gRPC (HTTP/2 insecure — TLS not configured)",
+        "tls_enabled": False,
+        "strategy": f"FLoRAStrategy + TA-CSFedAvg++ ({selection_mode})",
+        "selection_mode": selection_mode,
+        "current_round": latest_round,
+        "total_rounds": int(os.getenv("FEDTHREAT_NUM_ROUNDS", "3")),
+        "latest_selection": latest_selection,
+        "checkpoint": "local_adapter" if os.path.exists(lora_sf) else "unavailable",
+        "trainable_parameters": real_lora_params,
+        "adapter_size_mb": real_lora_mb,
+        "trainable_percent": None,
+        "base_model": "ehsanaghaei/SecureBERT",
+        "fusion_mechanism": "merge_and_unload() (In-memory inference)",
+        "dp_enabled": False,
+        "dp_epsilon": None,
+        "dp_delta": None,
+        "secure_aggregation_enabled": False,
+        "dp_guarantee": "Raw logs remain local on the client; Differential Privacy, Secure Aggregation, and TLS encryption are NOT currently implemented.",
         "audit_logs": audit_logs
     }
 
@@ -582,26 +631,38 @@ async def get_hardware_diagnostics():
     history_mb = _calculate_dir_size_mb(history_path)
     total_disk_mb = round(chroma_mb + lora_mb + xgboost_mb + history_mb, 2)
 
+    # Query real ChromaDB chunk counts read-only (zero hardcoded counts)
+    mitre_chunks = None
+    org_chunks = None
+    try:
+        mitre_chunks = rag_engine.collection.count() if hasattr(rag_engine, "collection") and rag_engine.collection is not None else None
+        org_chunks = rag_engine.client_collection.count() if hasattr(rag_engine, "client_collection") and rag_engine.client_collection is not None else None
+    except Exception:
+        pass
+
     storage_breakdown = [
-        {"name": "ChromaDB MITRE Vector Store", "size": f"{chroma_mb} MB", "desc": "858 STIX 2.1 ATT&CK vector chunks"},
-        {"name": "Client Node Local Profile", "size": f"{round(chroma_mb * 0.12, 1)} MB", "desc": "Personalized host memory & localized attack vectors"},
+        {"name": "ChromaDB MITRE Vector Store", "size": f"{chroma_mb} MB", "desc": f"{mitre_chunks} indexed MITRE ATT&CK chunks" if mitre_chunks is not None else "Count unavailable"},
+        {"name": "Client Node Local Profile", "size": f"{chroma_mb} MB" if org_chunks is not None else "0.0 MB", "desc": f"{org_chunks} local profile vector records (shared ChromaDB dir)" if org_chunks is not None else "Count unavailable"},
         {"name": "SecureBERT LoRA Weights", "size": f"{lora_mb} MB", "desc": "PEFT Low-Rank Adapter weights (safetensors)"},
         {"name": "5x XGBoost Ingress Models", "size": f"{xgboost_mb} MB", "desc": "Serialized decision trees & StandardScaler scalers"},
         {"name": "Client Sentinel Embedded SQL DB", "size": f"{history_mb} MB", "desc": "ACID relational schema (incidents, sensor events, timeline)"}
     ]
 
     latency_stages = [
-        {"stage": "Stage 1: Multi-Sensor XGBoost Triage", "latency": "1.4 ms", "role": "Filters 99% benign flows locally", "color": "green", "filled": 1},
-        {"stage": "Stage 2: Cross-Sensor Event Correlator", "latency": "3.5 ms", "role": "5-min rolling window CTI narrative synthesis", "color": "blue", "filled": 2},
-        {"stage": "Stage 3: SecureBERT LoRA Classifier", "latency": "42.8 ms", "role": "MPS GPU Accelerated sequence classification", "color": "purple", "filled": 4},
-        {"stage": "Stage 4: Private ChromaDB RAG Advisory", "latency": "340.5 ms", "role": "MITRE technique & mitigation retrieval", "color": "pink", "filled": 6}
+        {"stage": "Stage 1: Multi-Sensor XGBoost Triage", "latency": None, "role": "Local benign/anomaly triage", "color": "green", "filled": 0},
+        {"stage": "Stage 2: Cross-Sensor Event Correlator", "latency": None, "role": "5-min rolling window CTI narrative synthesis", "color": "blue", "filled": 0},
+        {"stage": "Stage 3: SecureBERT LoRA Classifier", "latency": None, "role": "Sequence classification", "color": "purple", "filled": 0},
+        {"stage": "Stage 4: Private ChromaDB RAG Advisory", "latency": None, "role": "MITRE technique & mitigation retrieval", "color": "pink", "filled": 0}
     ]
 
     return {
         "storage_breakdown": storage_breakdown,
         "total_disk_mb": total_disk_mb,
+        "mitre_enterprise_chunks": mitre_chunks,
+        "client_org_profile_chunks": org_chunks,
         "latency_stages": latency_stages,
-        "total_pipeline_latency": "< 390 ms"
+        "total_pipeline_latency": None,
+        "metrics_note": "Per-stage runtime latencies are not benchmarked by this endpoint."
     }
 
 # --- VIEW 2: ACTIVE INCIDENT & MITRE ATT&CK HUB ---
@@ -615,6 +676,8 @@ async def get_latest_incident():
     latest = threat_store.get_latest_incident()
     remediation_status = threat_store.get_remediation_status()
 
+    node_display_name = rag_engine.get_client_node_profile().get("display_name", "Local Edge Node")
+
     # If no incident has been recorded, return honest operational baseline (zero dummy alarms)
     if not latest:
         return {
@@ -623,7 +686,7 @@ async def get_latest_incident():
             "technique_id": "NORMAL",
             "confidence": 100.0,
             "severity": "NORMAL",
-            "target_asset": "Adithyan's MacBook Air (Protected)",
+            "target_asset": f"{node_display_name} (Protected)",
             "protocol": "TLS / Secure",
             "source_entity": "Normal Subnet Traffic",
             "narrative": "All 5 edge ingress sensors (Network, Auth, Host Endpoint, Web, Cloud Audit) report normal operational telemetry. Zero active threats or anomalous spikes detected.",
@@ -693,7 +756,7 @@ async def get_latest_incident():
         "technique_id": technique_id,
         "confidence": round(confidence * 100, 1),
         "severity": severity,
-        "target_asset": f"Adithyan's MacBook Air (Port {target_port} / TLS)",
+        "target_asset": f"{node_display_name} (Port {target_port})",
         "protocol": protocol,
         "source_entity": src,
         "narrative": narrative,
@@ -738,15 +801,14 @@ async def quarantine_host_remediation(req: QuarantineRequest):
 
 @app.post("/api/remediation/push_weights")
 async def push_weights_remediation():
-    """Extracts local LoRA weights and packages them for Colab Flower transmission."""
-    return {
-        "status": "success",
-        "action": "push_weights",
-        "message": "Zero-Day LoRA parameters (ΔW) packaged and dispatched to central Federation Hub!",
-        "parameters_count": 890118,
-        "delta_size_mb": 3.55,
-        "timestamp": datetime.now().strftime("%H:%M:%S")
-    }
+    """Manual weight push is not implemented; return honest 501 instead of fake success."""
+    raise HTTPException(
+        status_code=501,
+        detail=(
+            "Manual push_weights dispatch is not implemented. "
+            "Use a live Flower round to submit LoRA updates, or POST /api/model/sync to download the latest global model."
+        ),
+    )
 
 @app.get("/api/remediation/export_report")
 async def export_report_remediation():
@@ -767,3 +829,35 @@ async def export_report_remediation():
 async def get_remediation_status():
     """Returns active firewall ACL rules and quarantine state."""
     return threat_store.get_remediation_status()
+
+
+# --- PHASE 1: LOCAL GLOBAL-MODEL SYNC STATUS & PULL ENDPOINTS ---
+@app.get("/api/model/status")
+async def get_local_model_status():
+    """Returns the client's locally cached synced global model version and integrity metadata."""
+    try:
+        from edge.model_sync import LocalModelManager
+    except ImportError:
+        from model_sync import LocalModelManager
+    mgr = LocalModelManager()
+    meta = mgr.get_local_metadata()
+    return {
+        "has_synced_model": meta is not None and os.path.exists(mgr.model_path),
+        "local_version": mgr.get_local_version(),
+        "metadata": meta,
+        "sync_dir": mgr.sync_dir,
+    }
+
+
+@app.post("/api/model/sync")
+async def sync_global_model_endpoint():
+    """Pulls the latest verified global LoRA model from the central server (works for non-selected clients)."""
+    try:
+        from edge.model_sync import LocalModelManager
+    except ImportError:
+        from model_sync import LocalModelManager
+    mgr = LocalModelManager()
+    return mgr.sync_from_server(
+        server_api_url=os.getenv("FEDTHREAT_SERVER_API_URL", "http://127.0.0.1:8090"),
+        client_id=os.getenv("FEDTHREAT_CLIENT_ID", "edge-node-local"),
+    )
