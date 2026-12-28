@@ -1,6 +1,6 @@
 import os
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import flwr as fl
 from flwr.common import Scalar
@@ -10,6 +10,7 @@ from safetensors import safe_open
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 try:
+    from client.edge.crypto_utils import decode_b64, derive_aes_key, generate_x25519_keypair
     from client.edge.model_sync import LocalModelManager
     from client.edge.threat_metrics import (
         build_privacy_safe_metrics,
@@ -19,6 +20,7 @@ try:
     )
 except ImportError:
     try:
+        from edge.crypto_utils import decode_b64, derive_aes_key, generate_x25519_keypair
         from edge.model_sync import LocalModelManager
         from edge.threat_metrics import (
             build_privacy_safe_metrics,
@@ -27,6 +29,7 @@ except ImportError:
             compute_model_signals,
         )
     except ImportError:
+        from crypto_utils import decode_b64, derive_aes_key, generate_x25519_keypair
         from model_sync import LocalModelManager
         from threat_metrics import (
             build_privacy_safe_metrics,
@@ -146,6 +149,8 @@ class FedThreatClient(fl.client.NumPyClient):
         self.model_manager = LocalModelManager(sync_dir=global_sync_dir)
         self.model_version: int = 0
         self.model_sha256: str = ""
+        self._ephemeral_priv: Optional[Any] = None
+        self._ephemeral_round: Optional[int] = None
 
         adapter_path = _resolve_adapter_path()
         num_labels = _detect_num_labels(adapter_path)
@@ -217,7 +222,7 @@ class FedThreatClient(fl.client.NumPyClient):
             self.apply_local_global_weights()
         return res
 
-    def get_properties(self, config: Dict[str, Scalar]) -> Dict[str, Scalar]:
+    def _prepare_ephemeral_ecdh(self, config: Dict[str, Scalar]) -> Dict[str, Scalar]:
         """
         Generates a fresh ephemeral X25519 keypair per round and returns the
         public key plus logical client identity for cohort-scoped key derivation.
