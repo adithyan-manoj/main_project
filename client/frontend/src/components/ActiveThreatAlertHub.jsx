@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { blockIP, quarantineHost, exportIncidentReport } from '../api/client';
 import { 
   AlertTriangle, 
   ShieldCheck, 
@@ -207,7 +208,7 @@ export default function ActiveThreatAlertHub({ threatData, onPushWeights }) {
 
           <div className="mt-4 pt-3 border-t border-[#181c24] flex items-center justify-between text-[11px] text-gray-500 font-mono">
             <span>Federated Strategy: FLoRA</span>
-            <span className="text-purple-400">Differential Privacy ε=0.5</span>
+            <span className="text-purple-400">Zero Raw Data Exfiltration</span>
           </div>
         </div>
       </div>
@@ -216,7 +217,15 @@ export default function ActiveThreatAlertHub({ threatData, onPushWeights }) {
       <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-[#1a1e27]">
         <div className="flex flex-wrap items-center gap-2.5">
           <button
-            onClick={() => showToast("Ingress rule applied: CIDR 192.168.1.0/24 dropped at Edge iptables.")}
+            onClick={async () => {
+              try {
+                const targetIp = threatData?.source_entity || '0.0.0.0';
+                const res = await blockIP(targetIp);
+                showToast(res?.message || `Blocked ${targetIp} on edge firewall.`);
+              } catch {
+                showToast("Failed to apply firewall block: Edge API unreachable.");
+              }
+            }}
             className="flex items-center gap-2 h-9.5 px-4 rounded-xl bg-transparent border border-rose-500/40 hover:border-rose-500 text-rose-400 hover:text-rose-300 text-xs font-semibold transition-all hover:bg-rose-500/10 active:scale-95 cursor-pointer shadow-sm"
           >
             <Ban className="w-3.5 h-3.5" />
@@ -224,7 +233,14 @@ export default function ActiveThreatAlertHub({ threatData, onPushWeights }) {
           </button>
 
           <button
-            onClick={() => showToast("Edge host isolated from network segment. Management tunnel active.")}
+            onClick={async () => {
+              try {
+                const res = await quarantineHost(true);
+                showToast(res?.message || "Edge host quarantined.");
+              } catch {
+                showToast("Failed to quarantine host: Edge API unreachable.");
+              }
+            }}
             className="flex items-center gap-2 h-9.5 px-4 rounded-xl bg-transparent border border-amber-500/40 hover:border-amber-500 text-amber-400 hover:text-amber-300 text-xs font-semibold transition-all hover:bg-amber-500/10 active:scale-95 cursor-pointer shadow-sm"
           >
             <Server className="w-3.5 h-3.5" />
@@ -232,7 +248,14 @@ export default function ActiveThreatAlertHub({ threatData, onPushWeights }) {
           </button>
 
           <button
-            onClick={() => showToast("Incident dossier compiled. Downloaded PDF report.")}
+            onClick={async () => {
+              try {
+                const dossier = await exportIncidentReport();
+                showToast(`Incident dossier ${dossier?.report_id || ''} exported.`);
+              } catch {
+                showToast("Failed to export dossier: Edge API unreachable.");
+              }
+            }}
             className="flex items-center gap-2 h-9.5 px-4 rounded-xl bg-transparent border border-[#262d3a] hover:border-gray-500 text-gray-300 hover:text-white text-xs font-medium transition-all hover:bg-[#141821] active:scale-95 cursor-pointer shadow-sm"
           >
             <Download className="w-3.5 h-3.5" />

@@ -31,7 +31,7 @@ export default function EdgeDashboard() {
 
   // Threat & Telemetry States
   const [clientNode, setClientNode] = useState(null);
-  const [totalBlocked, setTotalBlocked] = useState(142);
+  const [totalBlocked, setTotalBlocked] = useState(0);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [isZeroDay, setIsZeroDay] = useState(true);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -136,51 +136,13 @@ export default function EdgeDashboard() {
       } else {
         throw new Error("Backend response error");
       }
-    } catch {
-      // High-Fidelity Simulation Fallback when Edge API is offline
-      setTimeout(() => {
-        if (isThreat) {
-          const simulatedData = {
-            status: "anomaly_detected",
-            xgboost_score: 1,
-            dstPort: 443,
-            protocol: "TCP",
-            narrative_translation: "Detected anomalous TCP network flow targeting destination port 443. The connection lasted 12000 microseconds transmitting 4500 forward packets, exhibiting asymmetric volumetric flood signatures characteristic of high-rate SYN flood resource exhaustion.",
-            securebert_classification: "T1498: Network Denial of Service",
-            securebert_confidence: isZeroDay ? 0.96 : 0.99,
-            llama3_advisory: {
-              threat_summary: "Volumetric denial-of-service packet inundation attempting resource exhaustion on edge TLS gateway.",
-              immediate_actions: [
-                "Drop incoming traffic originating from CIDR block 192.168.1.0/24",
-                "Rate-limit ingress TCP SYN packets on destination Port 443 via Edge iptables",
-                "Trigger priority LoRA parameter upload (ΔW) to Cloud Aggregator",
-                "Isolate edge client MAC-EDGE-01 from internal protected network segment"
-              ],
-              long_term_mitigations: [
-                "Enforce upstream BGP scrubbing for volumetric edge protection",
-                "Retrain Stage 1 XGBoost triage boundary on newly flagged packet flow thresholds",
-                "Publish verified MITRE technique IOC into collaborative federated memory"
-              ]
-            },
-            message: "All 4 ML Stages Complete! Live simulation payload active."
-          };
-          setThreatData(simulatedData);
-          setLastInjectedEvent(simulatedData);
-          setTotalBlocked(prev => prev + 1);
-        } else {
-          const benignData = {
-            status: "benign",
-            xgboost_score: 0,
-            dstPort: 443,
-            protocol: "TCP",
-            message: "Traffic is normal. Packet dropped by Stage 1 triage."
-          };
-          setThreatData(benignData);
-          setLastInjectedEvent(benignData);
-        }
-      }, 500);
+    } catch (err) {
+      setThreatData({
+        status: "error",
+        message: err?.message || "Edge API is offline or unreachable."
+      });
     } finally {
-      setTimeout(() => setIsProcessing(false), 500);
+      setIsProcessing(false);
     }
   };
 

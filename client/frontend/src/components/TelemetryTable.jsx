@@ -10,84 +10,9 @@ import {
   ShieldAlert
 } from 'lucide-react';
 
-const INITIAL_EVENTS = [
-  {
-    id: 'evt-01',
-    status: 'threat',
-    statusText: 'Blocked',
-    timestamp: '14:32:05.102',
-    src: '10.0.4.12:51240',
-    dst: '192.168.1.1:443',
-    protocol: 'TCP / 443',
-    confidence: 98,
-    isVolumetric: true,
-    category: 'T1498 DoS Flood'
-  },
-  {
-    id: 'evt-02',
-    status: 'benign',
-    statusText: 'Benign',
-    timestamp: '14:32:04.882',
-    src: '172.16.0.44:49812',
-    dst: '192.168.1.1:443',
-    protocol: 'TCP / 443',
-    confidence: 99,
-    isVolumetric: false,
-    category: 'Normal TLS'
-  },
-  {
-    id: 'evt-03',
-    status: 'threat',
-    statusText: 'Blocked',
-    timestamp: '14:32:03.415',
-    src: '198.51.100.89:3389',
-    dst: '192.168.1.1:3389',
-    protocol: 'TCP / 3389',
-    confidence: 94,
-    isVolumetric: true,
-    category: 'T1110 Brute Force'
-  },
-  {
-    id: 'evt-04',
-    status: 'benign',
-    statusText: 'Benign',
-    timestamp: '14:32:02.190',
-    src: '10.0.2.15:53210',
-    dst: '192.168.1.1:53',
-    protocol: 'UDP / 53',
-    confidence: 97,
-    isVolumetric: false,
-    category: 'DNS Query'
-  },
-  {
-    id: 'evt-05',
-    status: 'anomaly',
-    statusText: 'Anomaly',
-    timestamp: '14:32:00.045',
-    src: '203.0.113.12:8080',
-    dst: '192.168.1.1:80',
-    protocol: 'TCP / 80',
-    confidence: 91,
-    isVolumetric: true,
-    category: 'Zero-Day Probe'
-  },
-  {
-    id: 'evt-06',
-    status: 'benign',
-    statusText: 'Benign',
-    timestamp: '14:31:58.761',
-    src: '10.0.1.200:44120',
-    dst: '192.168.1.1:443',
-    protocol: 'TCP / 443',
-    confidence: 100,
-    isVolumetric: false,
-    category: 'Normal HTTPS'
-  }
-];
-
 export default function TelemetryTable({ externalEvent, onInspectPayload }) {
   const [filterQuery, setFilterQuery] = useState('');
-  const [events, setEvents] = useState(INITIAL_EVENTS);
+  const [events, setEvents] = useState([]);
   const [activeMenuId, setActiveMenuId] = useState(null);
   const [copiedId, setCopiedId] = useState(null);
 

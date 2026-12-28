@@ -3,14 +3,6 @@ import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from 'recharts';
 import { ShieldAlert } from 'lucide-react';
 import { fetchThreatDistribution } from '../api/client';
 
-const FALLBACK_THREAT_DATA = [
-  { name: 'Denial of Service (DoS)', value: 41, count: 58, color: '#ef4444' },
-  { name: 'Port Scanning & Recon', value: 25, count: 35, color: '#f97316' },
-  { name: 'Brute Force / IAM', value: 15, count: 22, color: '#f59e0b' },
-  { name: 'Zero-Day / Novelty', value: 12, count: 17, color: '#8b5cf6' },
-  { name: 'Web / API Injection', value: 7, count: 10, color: '#10b981' },
-];
-
 const CustomTooltip = ({ active, payload }) => {
   if (active && payload && payload.length) {
     const data = payload[0].payload;
@@ -30,8 +22,8 @@ const CustomTooltip = ({ active, payload }) => {
 };
 
 export default function ThreatDistributionDonut({ totalBlocked, refreshTrigger }) {
-  const [categories, setCategories] = useState(FALLBACK_THREAT_DATA);
-  const [displayTotal, setDisplayTotal] = useState(totalBlocked || 142);
+  const [categories, setCategories] = useState([]);
+  const [displayTotal, setDisplayTotal] = useState(totalBlocked || 0);
 
   // Fetch real threat distribution from backend
   useEffect(() => {

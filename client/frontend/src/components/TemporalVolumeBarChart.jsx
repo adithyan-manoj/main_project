@@ -4,27 +4,12 @@ import { fetchTemporalVolume } from '../api/client';
 
 const TIME_RANGES = ['1H', '24H', '7D', '1W', '1M'];
 
-const FALLBACK_HOURLY_DATA = [
-  { time: '02:00', value: 45, isPeak: false },
-  { time: '04:00', value: 30, isPeak: false },
-  { time: '06:00', value: 65, isPeak: false },
-  { time: '08:00', value: 120, isPeak: false },
-  { time: '10:00', value: 180, isPeak: false },
-  { time: '12:00', value: 210, isPeak: false },
-  { time: '14:00', value: 450, isPeak: true },
-  { time: '16:00', value: 290, isPeak: false },
-  { time: '18:00', value: 160, isPeak: false },
-  { time: '20:00', value: 95, isPeak: false },
-  { time: '22:00', value: 70, isPeak: false },
-  { time: '24:00', value: 50, isPeak: false },
-];
-
 export default function TemporalVolumeBarChart({ refreshTrigger }) {
   const [activeRange, setActiveRange] = useState('24H');
   const [hoveredBar, setHoveredBar] = useState(null);
-  const [timelineData, setTimelineData] = useState(FALLBACK_HOURLY_DATA);
-  const [peakDetails, setPeakDetails] = useState({ hour: '14:00', value: 450 });
-  const [totalInPeriod, setTotalInPeriod] = useState(1765);
+  const [timelineData, setTimelineData] = useState([]);
+  const [peakDetails, setPeakDetails] = useState({ hour: '--', value: 0 });
+  const [totalInPeriod, setTotalInPeriod] = useState(0);
 
   // Fetch real temporal attack graph from backend
   useEffect(() => {
@@ -34,15 +19,15 @@ export default function TemporalVolumeBarChart({ refreshTrigger }) {
         const data = await fetchTemporalVolume(activeRange);
         if (isMounted && data && data.data && data.data.length > 0) {
           setTimelineData(data.data);
-          if (data.peak_hour && data.peak_value) {
+          if (data.peak_hour !== undefined && data.peak_value !== undefined) {
             setPeakDetails({ hour: data.peak_hour, value: data.peak_value });
           }
-          if (data.total_in_period) {
+          if (data.total_in_period !== undefined) {
             setTotalInPeriod(data.total_in_period);
           }
         }
       } catch {
-        // Fallback intact if backend offline
+        // Leave empty when backend is offline
       }
     };
 
