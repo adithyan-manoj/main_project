@@ -1,4 +1,5 @@
 import logging
+from typing import Optional, Tuple
 import flwr as fl
 
 try:
@@ -33,6 +34,22 @@ except ImportError:
     from server_registry import ServerRegistry
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [CENTRAL FLOWER SERVER] %(message)s")
+
+
+def _load_tls_certificates() -> Optional[Tuple[bytes, bytes, bytes]]:
+    """Loads (ca_cert, server_cert, server_key) PEM bytes when TLS/mTLS is enabled."""
+    if not ENABLE_MTLS:
+        return None
+    if not (TLS_CA_CERT and TLS_SERVER_CERT and TLS_SERVER_KEY):
+        raise ValueError(
+            "FEDTHREAT_ENABLE_MTLS=true requires FEDTHREAT_TLS_CA_CERT, "
+            "FEDTHREAT_TLS_SERVER_CERT, and FEDTHREAT_TLS_SERVER_KEY to be set."
+        )
+    return (
+        load_pem_bytes(TLS_CA_CERT),
+        load_pem_bytes(TLS_SERVER_CERT),
+        load_pem_bytes(TLS_SERVER_KEY),
+    )
 
 
 def run_central_server():
@@ -85,6 +102,7 @@ def run_central_server():
             server_address=SERVER_ADDRESS,
             strategy=strategy,
             config=fl.server.ServerConfig(num_rounds=NUM_ROUNDS),
+            certificates=certificates,
         )
     except Exception as e:
         logging.error(f"Server execution error: {e}")

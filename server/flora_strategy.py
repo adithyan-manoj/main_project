@@ -15,6 +15,7 @@ from flwr.common import (
     Scalar,
 )
 from flwr.server.client_proxy import ClientProxy
+from cryptography.exceptions import InvalidTag
 
 try:
     from server.config import (
@@ -52,6 +53,8 @@ except ImportError:
     from server_registry import ServerRegistry
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [FLoRA STRATEGY] %(message)s")
+
+VALID_KEY_EXCHANGE_MODES = ("x25519", "round_key")
 
 
 def _flatten_ndarrays(ndarrays: List[np.ndarray]) -> Optional[np.ndarray]:
@@ -114,6 +117,10 @@ class FLoRAStrategy(fl.server.strategy.Strategy):
         model_store: Optional[GlobalModelStore] = None,
     ):
         super().__init__()
+        if key_exchange not in VALID_KEY_EXCHANGE_MODES:
+            raise ValueError(
+                f"Unsupported key_exchange '{key_exchange}'. Choose one of {VALID_KEY_EXCHANGE_MODES}."
+            )
         self.registry = registry or ServerRegistry()
         self.model_store = model_store or GlobalModelStore(
             base_dir=GLOBAL_CHECKPOINTS_DIR,
@@ -147,6 +154,11 @@ class FLoRAStrategy(fl.server.strategy.Strategy):
         self.current_model_hash: Optional[str] = None
         self.expected_tensor_shapes: Optional[List[List[int]]] = None
         self.round_start_times: Dict[int, float] = {}
+        # Ephemeral key store: server_round -> {logical_id: 32-byte AES key}
+        self.round_keys: Dict[int, Dict[str, bytes]] = {}
+        # Selected cohort map: server_round -> {proxy_cid: logical_id}
+        self.selected_cohorts: Dict[int, Dict[str, str]] = {}
+        self.last_skipped_bad: int = 0
 
         # In-memory per-client caches (keyed by logical client_id)
         self.cid_to_logical: Dict[str, str] = {}
@@ -312,6 +324,10 @@ class FLoRAStrategy(fl.server.strategy.Strategy):
                 org_name=logical_id if logical_id.startswith(("Org-", "org-")) else f"Org-{logical_id[:16]}",
                 ip_address="masked",
             )
+            fit_instructions.append((c, FitIns(fit_params, cfg)))
+
+        self.round_keys[server_round] = round_key_map
+        self.selected_cohorts[server_round] = cohort_map
 
             # Compute alignment & divergence using latest cached LoRA vector vs global reference
             last_vec = self.client_last_vectors.get(logical_id)

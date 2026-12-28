@@ -105,3 +105,9 @@ server/data/
 
 # 6. Flower FL & Application Runtime Logs
 *.log
+
+# 7. TLS / mTLS Certificates & Private Keys (NEVER COMMIT)
+*.pem
+*.key
+*.crt
+certs/

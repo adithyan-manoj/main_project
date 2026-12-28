@@ -3,6 +3,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 import flwr as fl
+from flwr.common import Scalar
 import torch
 from peft import PeftModel
 from safetensors import safe_open
@@ -215,6 +216,50 @@ class FedThreatClient(fl.client.NumPyClient):
         if res.get("status") in ("updated", "up_to_date"):
             self.apply_local_global_weights()
         return res
+
+    def get_properties(self, config: Dict[str, Scalar]) -> Dict[str, Scalar]:
+        """
+        Generates a fresh ephemeral X25519 keypair per round and returns the
+        public key plus logical client identity for cohort-scoped key derivation.
+        """
+        priv_key, pub_b64 = generate_x25519_keypair()
+        self._ephemeral_priv = priv_key
+        raw_round = config.get("server_round")
+        self._ephemeral_round = int(raw_round) if raw_round is not None else None
+        return {
+            "client_id": self.client_id,
+            "ecdh_pub_b64": pub_b64,
+            "model_version": self.model_version,
+        }
+
+    def _resolve_round_key(self, config: Dict[str, Scalar]) -> Tuple[Optional[bytes], str, int, str]:
+        """
+        Derives (Option B: X25519 ECDH) or decodes (Option A: round_key_b64) the
+        per-round AES-256-GCM key, and clears any stored ephemeral private key.
+        """
+        server_round = int(config.get("server_round", 0))
+        client_id = str(config.get("client_id") or self.client_id)
+        model_version = str(config.get("model_version") or self.model_version)
+
+        server_pub_b64 = config.get("server_ecdh_pub_b64")
+        if isinstance(server_pub_b64, str) and server_pub_b64:
+            if self._ephemeral_priv is None:
+                raise RuntimeError(
+                    "Received server_ecdh_pub_b64 without an active client ephemeral X25519 keypair."
+                )
+            priv = self._ephemeral_priv
+            self._ephemeral_priv = None
+            self._ephemeral_round = None
+            key = derive_aes_key(priv, server_pub_b64, server_round, client_id=client_id)
+            return key, client_id, server_round, model_version
+
+        round_key_b64 = config.get("round_key_b64")
+        if isinstance(round_key_b64, str) and round_key_b64:
+            self._ephemeral_priv = None
+            self._ephemeral_round = None
+            return decode_b64(round_key_b64), client_id, server_round, model_version
+
+        return None, client_id, server_round, model_version
 
     def get_parameters(self, config):
         """Extract only the trainable LoRA parameters."""
