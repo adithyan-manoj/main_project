@@ -1,5 +1,6 @@
 # FedThreat Central Server Dependencies (Cloud Aggregator)
 flwr>=1.7.0
+cryptography>=42.0.0
 torch>=2.0.0
 transformers>=4.38.0
 peft>=0.10.0
