@@ -1,5 +1,4 @@
 import os
-import json
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -47,6 +46,68 @@ CLASS_NAMES = [
     "T1098: Account Manipulation & Priv Escalation" # Class 5
 ]
 
+CLASS_LABELS_6: Dict[int, str] = {idx: name for idx, name in enumerate(CLASS_NAMES)}
+CLASS_LABELS_2: Dict[int, str] = {
+    0: "Benign / Defensive Operations",
+    1: "Malicious Threat",
+}
+
+_SECUREBERT_MODEL_NAME = "ehsanaghaei/SecureBERT"
+
+
+def _resolve_adapter_path() -> str:
+    """Returns the first existing local LoRA adapter directory, or the default candidate."""
+    candidates = [
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models", "securebert_lora")),
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "Models", "SecureBERT")),
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "Models", "SecureBERT")),
+    ]
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+    return candidates[0]
+
+
+def _detect_num_labels(adapter_path: str, default: int = 6) -> int:
+    """Auto-detects classifier head label count from a saved LoRA safetensors checkpoint."""
+    safetensors_file = os.path.join(adapter_path, "adapter_model.safetensors")
+    if os.path.exists(safetensors_file):
+        with safe_open(safetensors_file, framework="pt") as f:
+            for key in f.keys():
+                if "out_proj.weight" in key:
+                    return int(f.get_tensor(key).shape[0])
+    return default
+
+
+def _load_securebert_base(model_name: str, num_labels: int):
+    """Loads SecureBERT base model with dynamic HF kernel fetching disabled."""
+    try:
+        base_model = AutoModelForSequenceClassification.from_pretrained(
+            model_name,
+            num_labels=num_labels,
+            use_kernels=False,
+        )
+    except TypeError:
+        base_model = AutoModelForSequenceClassification.from_pretrained(
+            model_name,
+            num_labels=num_labels,
+        )
+    if hasattr(base_model, "use_kernels"):
+        base_model.use_kernels = False
+    return base_model
+
+
+def select_device(device: Optional[str] = None) -> str:
+    """Selects an explicit compute device or falls back to cuda -> mps -> cpu."""
+    if device:
+        return str(device)
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 class FedThreatClient(fl.client.NumPyClient):
     """
     Edge Sentinel Federated Learning Client (SecureBERT + LoRA).
@@ -85,47 +146,16 @@ class FedThreatClient(fl.client.NumPyClient):
         self.model_version: int = 0
         self.model_sha256: str = ""
 
-        candidates = [
-            os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models", "securebert_lora")),
-            os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "Models", "SecureBERT")),
-            os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "Models", "SecureBERT")),
-        ]
-        adapter_path = candidates[0]
-        for c in candidates:
-            if os.path.exists(c):
-                adapter_path = c
-                break
-
-        # Auto-detect num_labels from the saved LoRA checkpoint (supports both 2-class and 6-class)
-        num_labels = 6
-        safetensors_file = os.path.join(adapter_path, "adapter_model.safetensors")
-        if os.path.exists(safetensors_file):
-            with safe_open(safetensors_file, framework="pt") as f:
-                for key in f.keys():
-                    if "out_proj.weight" in key:
-                        num_labels = int(f.get_tensor(key).shape[0])
-                        break
+        adapter_path = _resolve_adapter_path()
+        num_labels = _detect_num_labels(adapter_path)
 
         self.num_labels = num_labels
         self.id2label = CLASS_LABELS_6 if num_labels == 6 else CLASS_LABELS_2
 
         # Load frozen SecureBERT base model matching the adapter's class count.
         # Disable transformers v5 dynamic HF kernel fetching so train()/eval() works cleanly offline on Windows.
-        model_name = "ehsanaghaei/SecureBERT"
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        try:
-            self.base_model = AutoModelForSequenceClassification.from_pretrained(
-                model_name,
-                num_labels=num_labels,
-                use_kernels=False,
-            )
-        except TypeError:
-            self.base_model = AutoModelForSequenceClassification.from_pretrained(
-                model_name,
-                num_labels=num_labels,
-            )
-        if hasattr(self.base_model, "use_kernels"):
-            self.base_model.use_kernels = False
+        self.tokenizer = AutoTokenizer.from_pretrained(_SECUREBERT_MODEL_NAME)
+        self.base_model = _load_securebert_base(_SECUREBERT_MODEL_NAME, num_labels)
 
         self.model = PeftModel.from_pretrained(
             self.base_model,
@@ -195,6 +225,10 @@ class FedThreatClient(fl.client.NumPyClient):
         if not parameters:
             return
         trainable_keys = [k for k, v in self.model.named_parameters() if v.requires_grad]
+        if len(trainable_keys) != len(parameters):
+            raise ValueError(
+                f"Parameter count mismatch: expected {len(trainable_keys)}, got {len(parameters)}"
+            )
         params_dict = zip(trainable_keys, parameters)
         state_dict = {
             k: torch.as_tensor(v, dtype=torch.float32, device=self.device)
@@ -325,19 +359,21 @@ class FedThreatClient(fl.client.NumPyClient):
             self.set_parameters(parameters)
             incoming_ver = config.get("model_version")
             incoming_sha = str(config.get("model_sha256") or "") or None
-            if incoming_ver is not None and int(incoming_ver) > 0:
+            if incoming_ver is not None:
                 try:
-                    self.model_manager.save_local_weights(
-                        ndarrays=list(parameters),
-                        version=int(incoming_ver),
-                        round_num=int(config.get("server_round", 0)),
-                        expected_sha256=None,
-                        source="flower_fit",
-                        extra={"server_sha256": incoming_sha} if incoming_sha else None,
-                    )
-                    self.model_version = int(incoming_ver)
-                    if incoming_sha:
-                        self.model_sha256 = incoming_sha
+                    ver_int = int(incoming_ver)
+                    if ver_int > 0:
+                        self.model_manager.save_local_weights(
+                            ndarrays=list(parameters),
+                            version=ver_int,
+                            round_num=int(config.get("server_round", 0)),
+                            expected_sha256=None,
+                            source="flower_fit",
+                            extra={"server_sha256": incoming_sha} if incoming_sha else None,
+                        )
+                        self.model_version = ver_int
+                        if incoming_sha:
+                            self.model_sha256 = incoming_sha
                 except Exception as exc:
                     logging.warning(f"[CLIENT {self.client_id}] Failed to cache incoming global model: {exc}")
 
@@ -362,11 +398,9 @@ class FedThreatClient(fl.client.NumPyClient):
         return self.get_parameters(config=None), int(out_metrics["num_samples"]), out_metrics
 
     def dynamic_merge_and_infer(self, raw_telemetry: str) -> dict:
-        """Stage 3: Zero-Latency Inference using merge_and_unload() with real softmax outputs."""
-        logging.info("Fusing global adapter into SecureBERT base model in-memory.")
-        merged_model = self.model.merge_and_unload()
-        merged_model.to(self.device)
-        merged_model.eval()
+        """Stage 3: Zero-Latency Inference without mutating LoRA adapters across FL rounds."""
+        self.model.to(self.device)
+        self.model.eval()
 
         inputs = self.tokenizer(
             raw_telemetry,
@@ -377,12 +411,12 @@ class FedThreatClient(fl.client.NumPyClient):
         inputs = {k: v.to(self.device) for k, v in inputs.items()}
 
         with torch.no_grad():
-            outputs = merged_model(**inputs)
+            outputs = self.model(**inputs)
             probs = torch.softmax(outputs.logits, dim=-1)[0]
             predicted_class = torch.argmax(probs, dim=-1).item()
             confidence = float(probs[predicted_class].item())
-            
-        threat_class = CLASS_NAMES[predicted_class] if predicted_class < len(CLASS_NAMES) else f"Technique Class {predicted_class}"
+
+        threat_class = self.id2label.get(predicted_class, f"Technique Class {predicted_class}")
         return {
             "threat_class": threat_class,
             "confidence": round(confidence, 4),
@@ -392,30 +426,25 @@ class FedThreatClient(fl.client.NumPyClient):
 
 _LOCAL_SECUREBERT_MODEL = None
 _LOCAL_SECUREBERT_TOKENIZER = None
+_LOCAL_SECUREBERT_ID2LABEL: Dict[int, str] = CLASS_LABELS_6
+
 
 def get_local_securebert():
     """Returns cached, local SecureBERT + LoRA model for zero-latency local inference."""
-    global _LOCAL_SECUREBERT_MODEL, _LOCAL_SECUREBERT_TOKENIZER
+    global _LOCAL_SECUREBERT_MODEL, _LOCAL_SECUREBERT_TOKENIZER, _LOCAL_SECUREBERT_ID2LABEL
     if _LOCAL_SECUREBERT_MODEL is None:
-        import os
-        from peft import PeftModel
-        model_name = "ehsanaghaei/SecureBERT"
-        _LOCAL_SECUREBERT_TOKENIZER = AutoTokenizer.from_pretrained(model_name)
-        base_model = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=6)
-        candidates = [
-            os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'models', 'securebert_lora')),
-            os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'Models', 'SecureBERT')),
-            os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Models', 'SecureBERT')),
-        ]
-        adapter_path = candidates[0]
-        for c in candidates:
-            if os.path.exists(c):
-                adapter_path = c
-                break
+        adapter_path = _resolve_adapter_path()
+        num_labels = _detect_num_labels(adapter_path)
+        _LOCAL_SECUREBERT_ID2LABEL = CLASS_LABELS_6 if num_labels == 6 else CLASS_LABELS_2
+        _LOCAL_SECUREBERT_TOKENIZER = AutoTokenizer.from_pretrained(_SECUREBERT_MODEL_NAME)
+        base_model = _load_securebert_base(_SECUREBERT_MODEL_NAME, num_labels)
+        device = select_device()
         _LOCAL_SECUREBERT_MODEL = PeftModel.from_pretrained(base_model, adapter_path)
+        _LOCAL_SECUREBERT_MODEL.to(device)
         _LOCAL_SECUREBERT_MODEL.eval()
-        logging.info(f"Initialized standalone SecureBERT + LoRA classifier from {adapter_path}")
+        logging.info(f"Initialized standalone SecureBERT + LoRA classifier from {adapter_path} on '{device}'")
     return _LOCAL_SECUREBERT_TOKENIZER, _LOCAL_SECUREBERT_MODEL
+
 
 def classify_threat_narrative(narrative_text: str) -> dict:
     """
@@ -423,14 +452,16 @@ def classify_threat_narrative(narrative_text: str) -> dict:
     """
     try:
         tokenizer, model = get_local_securebert()
+        device = next(model.parameters()).device
         inputs = tokenizer(narrative_text, return_tensors="pt", truncation=True, max_length=256)
+        inputs = {k: v.to(device) for k, v in inputs.items()}
         with torch.no_grad():
             outputs = model(**inputs)
             probs = torch.softmax(outputs.logits, dim=-1)[0]
             pred_idx = torch.argmax(probs, dim=-1).item()
             conf = float(probs[pred_idx].item())
-        
-        threat_class = CLASS_NAMES[pred_idx] if pred_idx < len(CLASS_NAMES) else f"Technique Class {pred_idx}"
+
+        threat_class = _LOCAL_SECUREBERT_ID2LABEL.get(pred_idx, f"Technique Class {pred_idx}")
         return {
             "threat_class": threat_class,
             "confidence": round(conf, 4),
