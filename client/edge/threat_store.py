@@ -137,50 +137,50 @@ class ThreatStore:
                 legacy_json_path = candidate
                 break
 
-        # Canonical baseline definitions grounded in CSE-CIC-IDS2018
+        # Canonical category definitions (start at 0; populated only by real detections or legacy migration)
         default_categories = {
             "dos": {
                 "name": "Denial of Service (DoS)",
                 "mitre_id": "T1498",
-                "count": 58,
+                "count": 0,
                 "color": "#ef4444"
             },
             "port_scan": {
                 "name": "Port Scanning & Recon",
                 "mitre_id": "T1046",
-                "count": 35,
+                "count": 0,
                 "color": "#f97316"
             },
             "brute_force": {
                 "name": "Brute Force / IAM",
                 "mitre_id": "T1110",
-                "count": 22,
+                "count": 0,
                 "color": "#f59e0b"
             },
             "zero_day": {
                 "name": "Zero-Day / Novelty",
                 "mitre_id": "T1190",
-                "count": 17,
+                "count": 0,
                 "color": "#8b5cf6"
             },
             "web_attack": {
                 "name": "Web / API Injection",
                 "mitre_id": "T1059",
-                "count": 10,
+                "count": 0,
                 "color": "#10b981"
             },
             "cloud_iam": {
                 "name": "Cloud / IAM Escalation",
                 "mitre_id": "T1098",
-                "count": 8,
+                "count": 0,
                 "color": "#06b6d4"
             }
         }
 
         default_timeline = {
-            "02:00": 45, "04:00": 30, "06:00": 65, "08:00": 120,
-            "10:00": 180, "12:00": 210, "14:00": 450, "16:00": 290,
-            "18:00": 160, "20:00": 95, "22:00": 70, "24:00": 50
+            "02:00": 0, "04:00": 0, "06:00": 0, "08:00": 0,
+            "10:00": 0, "12:00": 0, "14:00": 0, "16:00": 0,
+            "18:00": 0, "20:00": 0, "22:00": 0, "24:00": 0
         }
 
         saved_data = None
@@ -193,7 +193,7 @@ class ThreatStore:
                 print(f"[ThreatStore] Warning reading legacy json for migration: {e}")
 
         # 1. Total blocked & meta state
-        total_blocked = saved_data.get("total_blocked", 142) if saved_data else 142
+        total_blocked = saved_data.get("total_blocked", 0) if saved_data else 0
         is_quar = "1" if (saved_data and saved_data.get("is_quarantined")) else "0"
         cursor.execute("INSERT OR REPLACE INTO meta_state (key, value) VALUES ('total_blocked', ?);", (str(total_blocked),))
         cursor.execute("INSERT OR REPLACE INTO meta_state (key, value) VALUES ('is_quarantined', ?);", (is_quar,))

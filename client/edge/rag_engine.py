@@ -90,7 +90,7 @@ class RAGEngine:
         if count == 0:
             logging.info(f"[RAG] Initializing local client memory for node '{self.node_info['node_id']}' in ChromaDB...")
             
-            # Store Node Identity Document
+            # Store Node Identity Document only (zero fake baseline incidents)
             self.client_collection.add(
                 ids=["node_identity"],
                 documents=[f"Edge Sentinel Node deployed on {self.node_info['display_name']} ({self.node_info['node_id']}). Hardware OS: {self.node_info['os']}, Arch: {self.node_info['architecture']}."],
@@ -101,46 +101,7 @@ class RAGEngine:
                     "timestamp": datetime.now().isoformat()
                 }]
             )
-
-            # Seed initial localized attack distribution memory grounded in client node telemetry
-            baseline_incidents = [
-                # Denial of Service (DoS/DDoS) - 58 incidents
-                ("dos", "Denial of Service (DoS)", "T1498", "#ef4444", 58, 443, "Volumetric SYN flood packets targeting local TLS ingress port 443 on host"),
-                # Port Scanning & Recon - 35 incidents
-                ("port_scan", "Port Scanning & Recon", "T1046", "#f97316", 35, 80, "TCP SYN and FIN network reconnaissance sweep probing host ports"),
-                # Brute Force / IAM - 22 incidents
-                ("brute_force", "Brute Force / IAM", "T1110", "#f59e0b", 22, 22, "Repeated anomalous SSH credential authentication attempts on local interface"),
-                # Zero-Day / Novelty - 17 incidents
-                ("zero_day", "Zero-Day / Novelty", "T1190", "#8b5cf6", 17, 443, "Novel irregular payload duration triggering local LoRA adapter parameter update"),
-                # Web / API Injection - 10 incidents
-                ("web_attack", "Web / API Injection", "T1059", "#10b981", 10, 8080, "Anomalous URI parameter traversal probe targeting edge proxy gateway")
-            ]
-
-            doc_ids = []
-            docs = []
-            metas = []
-
-            for cat_key, cat_name, mitre_id, color, count_val, port, desc in baseline_incidents:
-                for i in range(count_val):
-                    doc_id = f"seed-{cat_key}-{i}"
-                    doc_ids.append(doc_id)
-                    docs.append(f"Incident: {desc} on {self.node_info['display_name']} (Port {port}). MITRE: {mitre_id}.")
-                    metas.append({
-                        "node_id": self.node_info["node_id"],
-                        "category": cat_key,
-                        "category_name": cat_name,
-                        "mitre_id": mitre_id,
-                        "color": color,
-                        "port": port,
-                        "timestamp": datetime.now().isoformat()
-                    })
-
-            self.client_collection.add(
-                ids=doc_ids,
-                documents=docs,
-                metadatas=metas
-            )
-            logging.info(f"[RAG] Successfully seeded {len(doc_ids)} localized vector memories in ChromaDB.")
+            logging.info(f"[RAG] Initialized clean node_identity memory for '{self.node_info['node_id']}'.")
 
     def record_local_incident(self, classification: str, is_zero_day: bool = False, src_ip: str = "192.168.1.100", dst_port: int = 443, protocol: str = "TCP", confidence: float = 0.96):
         """
@@ -212,9 +173,6 @@ class RAGEngine:
                     categories_map[cat]["count"] += 1
                     total_incidents += 1
 
-            if total_incidents == 0:
-                total_incidents = 142
-
             formatted_categories = []
             for k, item in categories_map.items():
                 percent = round((item["count"] / total_incidents) * 100) if total_incidents > 0 else 0
@@ -237,7 +195,7 @@ class RAGEngine:
             logging.error(f"[RAG] Error querying threat distribution from ChromaDB: {e}")
             return {
                 "client_node": self.node_info,
-                "total_blocked": 142,
+                "total_blocked": 0,
                 "categories": [],
                 "error": str(e)
             }
@@ -301,22 +259,14 @@ MITRE ATT&CK CONTEXT:
             raw_text = result_json.get("response", "{}")
             return json.loads(raw_text)
         except Exception as e:
-            logging.warning(f"[RAG] Ollama offline ({e}). Generating personalized ChromaDB mitigation for {node_name}.")
+            logging.warning(f"[RAG] Ollama offline ({e}). Returning raw MITRE context without synthetic advisory.")
             return {
-                "threat_summary": f"Volumetric {threat_class} detected targeting edge client '{node_name}'. Anomalous packet flood exceeds normal traffic baseline.",
-                "immediate_actions": [
-                    f"Rate-limit incoming packets on destination Port 443 via {node_name} firewall",
-                    "Drop ingress traffic originating from anomalous source CIDR block",
-                    "Trigger priority LoRA parameter upload (ΔW) to Cloud Flower Aggregator",
-                    f"Isolate {node_name} from local corporate subnet during active mitigation"
-                ],
-                "long_term_mitigations": [
-                    "Enforce upstream BGP scrubbing for volumetric edge protection",
-                    "Retrain Stage 1 XGBoost triage boundary on newly flagged packet flow thresholds",
-                    f"Sync verified MITRE technique IOC into {node_name} local RAG memory"
-                ],
+                "threat_summary": f"Ollama LLM offline ({e}); raw MITRE ATT&CK context retrieved for {threat_class}.",
+                "immediate_actions": [],
+                "long_term_mitigations": [],
+                "mitre_context": mitre_context,
                 "ollama_status": "offline",
-                "client_node": node_name
+                "client_node": node_name,
             }
 
     def generate_health_report(self, cpu: float, memory: float) -> str:

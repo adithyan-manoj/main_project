@@ -90,3 +90,9 @@ MODEL_DIST_TOKEN_FILE = os.getenv(
     "FEDTHREAT_MODEL_DIST_TOKEN_FILE",
     os.path.join(DATA_DIR, "model_dist_token.txt"),
 )
+
+# Optional Flower gRPC TLS / mTLS Configuration
+ENABLE_MTLS = os.getenv("FEDTHREAT_ENABLE_MTLS", "false").strip().lower() in ("1", "true", "yes")
+TLS_CA_CERT = os.getenv("FEDTHREAT_TLS_CA_CERT", "")
+TLS_SERVER_CERT = os.getenv("FEDTHREAT_TLS_SERVER_CERT", "")
+TLS_SERVER_KEY = os.getenv("FEDTHREAT_TLS_SERVER_KEY", "")

@@ -1,4 +1,5 @@
 import os
+import asyncio
 import logging
 import psutil
 import time
@@ -94,15 +95,8 @@ async def process_telemetry(payload: TelemetryPayload):
     try:
         prediction, confidence, sensor_details = sensor_manager.evaluate(feature_dict)
     except Exception as e:
-        logging.warning(f"SensorManager evaluation fallback: {e}")
-        prediction = 1 if feature_dict.get("Flow_Duration", 0) > 10000 or simulate_zero_day else 0
-        confidence = 0.98 if prediction == 1 else 0.05
-        sensor_details = {"sensor": modality}
-
-    # Demo Override: ensure anomaly fires if Flow_Duration is elevated or simulate_zero_day is active
-    if simulate_zero_day and prediction == 0 and feature_dict.get("Flow_Duration", 0) > 10000:
-        prediction = 1
-        confidence = max(confidence, 0.96)
+        logging.error(f"SensorManager evaluation failed: {e}")
+        raise HTTPException(status_code=503, detail=f"Stage 1 sensor evaluation unavailable: {e}")
 
     # Extract packet volume if present
     pkt_count = feature_dict.get("Tot_Fwd_Pkts") or feature_dict.get("packets") or 1
@@ -152,10 +146,14 @@ async def process_telemetry(payload: TelemetryPayload):
                     from edge.client import trigger_federated_round
                 except ImportError:
                     from client import trigger_federated_round
-                fl_client = trigger_federated_round(anomaly_data, server_address=server_addr)
+                fl_client = await asyncio.to_thread(
+                    trigger_federated_round,
+                    anomaly_data,
+                    server_address=server_addr,
+                )
                 classification_result = fl_client.dynamic_merge_and_infer(narrative_text)
                 threat_class = classification_result.get("threat_class")
-                confidence = classification_result.get("confidence", 0.96)
+                confidence = classification_result.get("confidence", confidence)
                 inference_engine = classification_result.get("engine", "SecureBERT-FLoRA-Merged")
                 logging.info(f"FLoRA round aggregated with {server_addr}: {threat_class} ({confidence:.1%})")
             except Exception as e:
@@ -175,27 +173,14 @@ async def process_telemetry(payload: TelemetryPayload):
                         from client import classify_threat_narrative as _ctn
                 else:
                     _ctn = classify_threat_narrative
-                res = _ctn(narrative_text)
+                res = await asyncio.to_thread(_ctn, narrative_text)
                 threat_class = res["threat_class"]
                 confidence = res["confidence"]
                 inference_engine = res.get("engine", "SecureBERT-LoRA-Neural")
                 logging.info(f"SecureBERT Neural Classification: {threat_class} ({confidence:.1%})")
             except Exception as e:
-                logging.warning(f"[SecureBERT Fallback Activated] Neural model exception ({e}). Using calibrated mapping.")
-                inference_engine = "Calibrated-Fallback"
-                if is_campaign:
-                    threat_class = "T1190: Exploit Public-Facing Application & Account Takeover"
-                elif modality == "auth":
-                    threat_class = "T1110: Brute Force & Credential Stuffing"
-                elif modality == "endpoint":
-                    threat_class = "T1059: Command and Scripting Interpreter"
-                elif modality == "web":
-                    threat_class = "T1190: Exploit Public-Facing Application"
-                elif modality == "cloud":
-                    threat_class = "T1098: Account Manipulation & Cloud Privilege Escalation"
-                else:
-                    threat_class = "T1498: Network Denial of Service"
-                confidence = max(confidence, 0.96)
+                logging.error(f"Stage 3 SecureBERT inference failed: {e}")
+                raise HTTPException(status_code=503, detail=f"Stage 3 SecureBERT inference unavailable: {e}")
     else:
         logging.warning("🛡️ KNOWN THREAT DETECTED! Bypassing Federation, using fast local SecureBERT inference...")
         try:
@@ -206,27 +191,14 @@ async def process_telemetry(payload: TelemetryPayload):
                     from client import classify_threat_narrative as _ctn
             else:
                 _ctn = classify_threat_narrative
-            res = _ctn(narrative_text)
+            res = await asyncio.to_thread(_ctn, narrative_text)
             threat_class = res["threat_class"]
             confidence = res["confidence"]
             inference_engine = res.get("engine", "SecureBERT-LoRA-Neural")
             logging.info(f"SecureBERT Neural Classification (Known Threat): {threat_class} ({confidence:.1%})")
         except Exception as e:
-            logging.warning(f"[SecureBERT Fallback Activated] Neural model exception ({e}). Using calibrated mapping.")
-            inference_engine = "Calibrated-Fallback"
-            if is_campaign:
-                threat_class = "T1190: Exploit Public-Facing Application & Account Takeover"
-            elif modality == "auth":
-                threat_class = "T1110: Brute Force & Credential Stuffing"
-            elif modality == "endpoint":
-                threat_class = "T1059: Command and Scripting Interpreter"
-            elif modality == "web":
-                threat_class = "T1190: Exploit Public-Facing Application"
-            elif modality == "cloud":
-                threat_class = "T1098: Account Manipulation & Cloud Privilege Escalation"
-            else:
-                threat_class = "T1498: Network Denial of Service"
-            confidence = 0.99
+            logging.error(f"Stage 3 SecureBERT inference failed: {e}")
+            raise HTTPException(status_code=503, detail=f"Stage 3 SecureBERT inference unavailable: {e}")
 
     # --- STAGE 4: LLAMA-3 RAG ADVISORY ---
     logging.warning(f"🔍 Generating Mitigation Advisory for {threat_class}...")
@@ -427,9 +399,9 @@ async def get_sensor_health():
             "name": "Network Flow Sensor",
             "dataset": "CIC-IDS2018",
             "status": "Active" if sensor_manager.network_model is not None else "Degraded",
-            "latency": "1.8 ms",
-            "accuracy": "99.82%",
-            "rate": ingress_monitor.get_sensor_rate("network") if ingress_monitor else "1,240 pkts/s",
+            "latency": None,
+            "accuracy": None,
+            "rate": ingress_monitor.get_sensor_rate("network") if ingress_monitor else "0 pkts/s",
             "color": "blue",
             "topFeatures": ", ".join(sensor_manager.network_features[:4]) if sensor_manager.network_features else None,
             "anomalies_detected": sensor_counts["network"]
@@ -439,9 +411,9 @@ async def get_sensor_health():
             "name": "Auth & IAM Sensor",
             "dataset": "BGL / Syslog",
             "status": "Active" if sensor_manager.auth_model is not None else "Degraded",
-            "latency": "1.2 ms",
-            "accuracy": "99.41%",
-            "rate": ingress_monitor.get_sensor_rate("auth") if ingress_monitor else "14 events/min",
+            "latency": None,
+            "accuracy": None,
+            "rate": ingress_monitor.get_sensor_rate("auth") if ingress_monitor else "0 events/min",
             "color": "pink",
             "topFeatures": ", ".join(sensor_manager.auth_features[:4]) if sensor_manager.auth_features else None,
             "anomalies_detected": sensor_counts["auth"]
@@ -451,9 +423,9 @@ async def get_sensor_health():
             "name": "Host Sysmon Sensor",
             "dataset": "DARPA TC / Sysmon",
             "status": "Active" if sensor_manager.endpoint_model is not None else "Degraded",
-            "latency": "1.4 ms",
-            "accuracy": "99.18%",
-            "rate": ingress_monitor.get_sensor_rate("sysmon") if ingress_monitor else "94 logs/s",
+            "latency": None,
+            "accuracy": None,
+            "rate": ingress_monitor.get_sensor_rate("sysmon") if ingress_monitor else "0 logs/s",
             "color": "purple",
             "topFeatures": ", ".join(sensor_manager.endpoint_features[:4]) if sensor_manager.endpoint_features else None,
             "anomalies_detected": sensor_counts["endpoint"]
@@ -463,9 +435,9 @@ async def get_sensor_health():
             "name": "Web HTTP / API Sensor",
             "dataset": "CSIC 2010",
             "status": "Active" if sensor_manager.web_model is not None else "Degraded",
-            "latency": "1.1 ms",
-            "accuracy": "99.64%",
-            "rate": ingress_monitor.get_sensor_rate("web") if ingress_monitor else "45 req/s",
+            "latency": None,
+            "accuracy": None,
+            "rate": ingress_monitor.get_sensor_rate("web") if ingress_monitor else "0 req/s",
             "color": "green",
             "topFeatures": ", ".join(sensor_manager.web_features[:4]) if sensor_manager.web_features else None,
             "anomalies_detected": sensor_counts["web"]
@@ -475,9 +447,9 @@ async def get_sensor_health():
             "name": "Cloud Audit Sensor",
             "dataset": "AWS CloudTrail",
             "status": "Active" if sensor_manager.cloud_model is not None else "Degraded",
-            "latency": "1.5 ms",
-            "accuracy": "99.55%",
-            "rate": ingress_monitor.get_sensor_rate("cloud") if ingress_monitor else "8 events/min",
+            "latency": None,
+            "accuracy": None,
+            "rate": ingress_monitor.get_sensor_rate("cloud") if ingress_monitor else "0 events/min",
             "color": "amber",
             "topFeatures": ", ".join(sensor_manager.cloud_features[:4]) if sensor_manager.cloud_features else None,
             "anomalies_detected": sensor_counts["cloud"]
@@ -821,7 +793,7 @@ async def export_report_remediation():
         "node_info": node_profile,
         "incident": latest,
         "total_threats_blocked": threat_store.state["total_blocked"],
-        "compliance": "Zero Raw Data Exfiltration • Differential Privacy Guaranteed (ε=0.5, δ=1e-5)"
+        "compliance": "Zero Raw Data Exfiltration (privacy-safe scalar telemetry only)"
     }
     return dossier
 

@@ -13,7 +13,12 @@ try:
         MIN_CLIENTS_PER_ROUND,
         NUM_ANCHORS,
         GLOBAL_CHECKPOINTS_DIR,
+        ENABLE_MTLS,
+        TLS_CA_CERT,
+        TLS_SERVER_CERT,
+        TLS_SERVER_KEY,
     )
+    from server.crypto_utils import load_pem_bytes
     from server.flora_strategy import FLoRAStrategy
     from server.model_store import GlobalModelStore, get_or_create_dist_token
     from server.server_registry import ServerRegistry
@@ -28,7 +33,12 @@ except ImportError:
         MIN_CLIENTS_PER_ROUND,
         NUM_ANCHORS,
         GLOBAL_CHECKPOINTS_DIR,
+        ENABLE_MTLS,
+        TLS_CA_CERT,
+        TLS_SERVER_CERT,
+        TLS_SERVER_KEY,
     )
+    from crypto_utils import load_pem_bytes
     from flora_strategy import FLoRAStrategy
     from model_store import GlobalModelStore, get_or_create_dist_token
     from server_registry import ServerRegistry
@@ -97,6 +107,7 @@ def run_central_server():
         model_store=model_store,
     )
 
+    certificates = _load_tls_certificates()
     try:
         fl.server.start_server(
             server_address=SERVER_ADDRESS,

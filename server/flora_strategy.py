@@ -117,10 +117,6 @@ class FLoRAStrategy(fl.server.strategy.Strategy):
         model_store: Optional[GlobalModelStore] = None,
     ):
         super().__init__()
-        if key_exchange not in VALID_KEY_EXCHANGE_MODES:
-            raise ValueError(
-                f"Unsupported key_exchange '{key_exchange}'. Choose one of {VALID_KEY_EXCHANGE_MODES}."
-            )
         self.registry = registry or ServerRegistry()
         self.model_store = model_store or GlobalModelStore(
             base_dir=GLOBAL_CHECKPOINTS_DIR,
@@ -231,7 +227,6 @@ class FLoRAStrategy(fl.server.strategy.Strategy):
             res = proxy.get_properties(
                 ins=GetPropertiesIns(config={"server_round": server_round}),
                 timeout=self.properties_timeout,
-                group_id=None,
             )
             if res is not None and res.status.code == Code.OK and res.properties:
                 return dict(res.properties)
@@ -324,10 +319,6 @@ class FLoRAStrategy(fl.server.strategy.Strategy):
                 org_name=logical_id if logical_id.startswith(("Org-", "org-")) else f"Org-{logical_id[:16]}",
                 ip_address="masked",
             )
-            fit_instructions.append((c, FitIns(fit_params, cfg)))
-
-        self.round_keys[server_round] = round_key_map
-        self.selected_cohorts[server_round] = cohort_map
 
             # Compute alignment & divergence using latest cached LoRA vector vs global reference
             last_vec = self.client_last_vectors.get(logical_id)
